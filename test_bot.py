@@ -34,7 +34,9 @@ os.environ["HOST_WORKSPACE"] = _TMP_ENV
 os.environ["CLAUDE_CONTAINER"] = "test-container"
 os.environ["CLAUDE_EXEC_MODE"] = "docker"
 os.environ["BASALT_ADDR"] = ""
-os.environ["CLAUDE_TIMEOUT"] = "600"
+os.environ["CLAUDE_TIMEOUT"] = "600"  # key cũ — bot vẫn đọc (fallback thành idle)
+os.environ["CLAUDE_IDLE_TIMEOUT"] = ""
+os.environ["CLAUDE_TOTAL_TIMEOUT"] = "3600"
 os.environ["MAX_PARALLEL"] = "2"
 
 # ---------- stub package `telegram` nếu chưa cài thư viện thật ----------
@@ -209,7 +211,8 @@ class ClaudeRunner:
             return (self.claude_bin_rc, "", "")
         return (0, "", "")
 
-    async def stream(self, cmd, cwd=None, timeout=None, on_event=None):
+    async def stream(self, cmd, cwd=None, idle_timeout=None, max_total=None,
+                     on_event=None):
         # phần chạy claude đi qua bot.run_claude_stream
         self.claude_calls.append(list(cmd))
         self.claude_cwds.append(cwd)
@@ -222,6 +225,7 @@ class ClaudeRunner:
             "text": out or "",
             "err": err,
             "timed_out": rc in (124, 137),
+            "timed_out_kind": "total" if rc in (124, 137) else None,
             "is_error": False,
         }
 
@@ -383,25 +387,27 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             msg = FakeMessage(text="long job", chat_id=-2000 - rc)
             runner = ClaudeRunner([(rc, "", "")])
             await self.run_handle(FakeUpdate(msg), runner)
-            self.assertIn("Hết thời gian chờ", msg.replies[0])
+            self.assertIn("đã dừng tác vụ", msg.replies[0])
             self.assertTrue(bot.get_session(self.key_of(msg))["started"])
 
-    async def test_internal_deadline_no_retry_and_marks_started(self):
-        # bot tự giết process (deadline N+30): rc=-9, timed_out=True
-        # -> không retry flag kia, vẫn báo hết thời gian, vẫn mark_started
+    async def test_idle_timeout_no_retry_and_marks_started(self):
+        # stream im lặng quá idle timeout -> bot tự giết process: rc=-9,
+        # timed_out=True, kind="idle" -> không retry flag kia, vẫn mark_started
         msg = FakeMessage(text="job")
         calls = []
 
-        async def fake_stream(cmd, cwd=None, timeout=None, on_event=None):
+        async def fake_stream(cmd, cwd=None, idle_timeout=None, max_total=None,
+                              on_event=None):
             calls.append(list(cmd))
             return {"rc": -9, "result": None, "text": "", "err": "",
-                    "timed_out": True, "is_error": False}
+                    "timed_out": True, "timed_out_kind": "idle",
+                    "is_error": False}
 
         with mock.patch.object(bot, "run", ClaudeRunner()), \
                 mock.patch.object(bot, "run_claude_stream", fake_stream):
             await bot.handle(FakeUpdate(msg), FakeContext())
         self.assertEqual(len(calls), 1)
-        self.assertIn("Hết thời gian chờ", msg.replies[0])
+        self.assertIn("Không có tiến trình", msg.replies[0])
         self.assertTrue(bot.get_session(self.key_of(msg))["started"])
 
     # ---------- chế độ chạy: docker exec vs direct ----------
@@ -602,15 +608,27 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--include-partial-messages", call)
         self.assertIn("--verbose", call)
 
+    async def test_container_timeout_uses_total_cap(self):
+        # timeout -k 10 N bọc trong container phải theo trần tuyệt đối,
+        # không phải idle timeout
+        msg = FakeMessage(text="hi")
+        runner = ClaudeRunner()
+        await self.run_handle(FakeUpdate(msg), runner)
+        call = runner.claude_calls[0]
+        i = call.index("timeout")
+        self.assertEqual(call[i + 1:i + 4], ["-k", "10", str(bot.TOTAL_TIMEOUT)])
+
 
 class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
     """Test run_claude_stream() với process thật (python phát NDJSON)."""
 
     @staticmethod
-    async def _run(script: str, timeout: float = 10):
+    async def _run(script: str, idle_timeout: float = 10.0,
+                   max_total: float | None = 60.0):
         events: list = []
         res = await bot.run_claude_stream(
-            [sys.executable, "-c", script], cwd=None, timeout=timeout,
+            [sys.executable, "-c", script], cwd=None,
+            idle_timeout=idle_timeout, max_total=max_total,
             on_event=events.append,
         )
         return res, events
@@ -675,11 +693,42 @@ class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["rc"], 3)
         self.assertIn("boom", res["err"])
 
-    async def test_timeout_kills_process(self):
+    async def test_idle_timeout_kills_silent_process(self):
         t0 = time.monotonic()
-        res, _ = await self._run("import time; time.sleep(30)", timeout=0.3)
+        res, _ = await self._run("import time; time.sleep(30)",
+                                 idle_timeout=0.3, max_total=None)
         self.assertTrue(res["timed_out"])
+        self.assertEqual(res["timed_out_kind"], "idle")
         self.assertLess(time.monotonic() - t0, 5)  # không chờ đủ 30s
+
+    async def test_progressing_stream_not_killed_by_idle(self):
+        # event chảy đều mỗi 0.05s, tổng thời gian chạy dài hơn idle window
+        # (1s > 0.4s): còn nhả chữ thì không được cắt, phải chạy tới hết
+        script = (
+            "import json, time\n"
+            "for _ in range(20):\n"
+            "    print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'text','text':'chunk'}]}}), flush=True)\n"
+            "    time.sleep(0.05)\n"
+            "print(json.dumps({'type':'result','result':'done'}), flush=True)\n"
+        )
+        res, _ = await self._run(script, idle_timeout=0.4, max_total=None)
+        self.assertFalse(res["timed_out"])
+        self.assertEqual(res["result"], "done")
+
+    async def test_total_cap_kills_even_when_progressing(self):
+        # event chảy vô hạn nhưng max_total nhỏ -> trần tuyệt đối vẫn giết,
+        # kind="total" (idle=5s không bao giờ chạm tới)
+        script = (
+            "import json, time\n"
+            "while True:\n"
+            "    print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'text','text':'chunk'}]}}), flush=True)\n"
+            "    time.sleep(0.05)\n"
+        )
+        res, _ = await self._run(script, idle_timeout=5, max_total=0.3)
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["timed_out_kind"], "total")
 
     async def test_empty_output(self):
         res, _ = await self._run("pass")

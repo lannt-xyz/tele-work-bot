@@ -29,7 +29,12 @@ ALLOWED_CHAT_ID = int(_chat) if _chat else None  # tuỳ chọn: khoá vào đú
 CONTAINER = os.environ.get("CLAUDE_CONTAINER", "claude-cli-basalt")
 HOST_WORKSPACE = Path(os.environ["HOST_WORKSPACE"]).resolve()
 BASALT_ADDR = os.environ.get("BASALT_ADDR", "").strip()  # vd "basalt-qwen4:8080"; trống = bỏ qua
-TIMEOUT = int(os.environ.get("CLAUDE_TIMEOUT", "600"))  # giây, tính trong container
+# idle timeout: stream im lặng quá số giây này -> coi như kẹt, giết.
+# Key cũ CLAUDE_TIMEOUT vẫn được đọc (thành idle) để tương thích .env hiện có.
+_idle_env = os.environ.get("CLAUDE_IDLE_TIMEOUT", "").strip()
+IDLE_TIMEOUT = int(_idle_env) if _idle_env else int(os.environ.get("CLAUDE_TIMEOUT", "600"))
+# trần tuyệt đối mỗi lượt: phòng loop vô hạn vẫn nhả event đều đều
+TOTAL_TIMEOUT = int(os.environ.get("CLAUDE_TOTAL_TIMEOUT", "3600"))
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
 EXEC_MODE = os.environ.get("CLAUDE_EXEC_MODE", "docker").strip().lower()
 if EXEC_MODE not in ("docker", "direct"):
@@ -306,15 +311,22 @@ class LiveStatus:
 
 
 # ---------- chạy claude dạng stream ----------
-async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
-                            on_event) -> dict:
+async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float,
+                            on_event, max_total: float | None = None) -> dict:
     """Chạy lệnh trả về NDJSON (claude --output-format stream-json).
 
     Đọc từng dòng; với mỗi event JSON hợp lệ gọi on_event(ev) (để cập nhật
     tin trạng thái). Không huỷ giữa chừng khi readline đang chờ — dùng
     asyncio.wait với task giữ nguyên để không mất dữ liệu partial.
 
-    Trả về: {rc, result, text, err, timed_out, is_error}
+    Hai giới hạn thời gian:
+    - idle_timeout: stream im lặng quá số giây này -> coi như kẹt, giết
+      (timed_out=True, kind "idle"). Mọi dòng output (kể cả noise không phải
+      JSON) đều reset đồng hồ — claude còn nhả chữ thì không bị cắt.
+    - max_total: trần tuyệt đối mỗi lượt -> kind "total" (phòng loop vô hạn
+      vẫn đều đặn nhả event).
+
+    Trả về: {rc, result, text, err, timed_out, timed_out_kind, is_error}
     - result: trường `result` của event cuối (câu trả lời hoàn chỉnh)
     - text:   tổng text các tin assistant (phòng khi không có event result)
     """
@@ -330,14 +342,20 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
     is_error = False
     text_parts: list[str] = []
     timed_out = False
+    timed_out_kind: str | None = None  # "idle" | "total"
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    t0 = loop.time()
+    last_event = t0
     pending: asyncio.Task | None = None
     try:
         while True:
-            remaining = deadline - loop.time()
+            now = loop.time()
+            idle_left = idle_timeout - (now - last_event)
+            remaining = idle_left if max_total is None else min(
+                idle_left, max_total - (now - t0))
             if remaining <= 0:
                 timed_out = True
+                timed_out_kind = "idle" if idle_left <= 0 else "total"
                 break
             if pending is None:
                 pending = asyncio.ensure_future(proc.stdout.readline())
@@ -348,6 +366,7 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
             pending = None
             if not line:
                 break  # EOF: process đã exits
+            last_event = loop.time()  # có dòng output (kể cả noise) -> còn sống
             s = line.decode(errors="replace").strip()
             if not s.startswith("{"):
                 continue  # rác trên stdout (log wrapper...), bỏ qua
@@ -386,6 +405,7 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
         "text": "\n".join(text_parts),
         "err": err,
         "timed_out": timed_out,
+        "timed_out_kind": timed_out_kind,
         "is_error": is_error,
     }
 
@@ -499,13 +519,17 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
             async def claude_run(f: list[str]) -> dict:
                 return await run_claude_stream(
+                    # timeout trong container = trần tuyệt đối (SIGTERM, quá 10s
+                    # thì SIGKILL); max_total=N+30 của bot là backstop nếu lệnh
+                    # timeout trong container hỏng
                     [*prefix,
-                     "timeout", "-k", "10", str(TIMEOUT),
+                     "timeout", "-k", "10", str(TOTAL_TIMEOUT),
                      "claude", "-p", prompt, *f,
                      "--output-format", "stream-json", "--verbose",
                      "--include-partial-messages",
                      "--dangerously-skip-permissions"],
-                    cwd=cwd, timeout=TIMEOUT + 30, on_event=status.feed,
+                    cwd=cwd, idle_timeout=IDLE_TIMEOUT,
+                    max_total=TOTAL_TIMEOUT + 30, on_event=status.feed,
                 )
 
             typing = asyncio.create_task(keep_typing(context.bot, msg.chat_id, tid))
@@ -530,7 +554,15 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 if rc in (0, 124, 137) or res["timed_out"] or out:
                     mark_started(key, sid)
                 if res["timed_out"] or rc in (124, 137):
-                    reply = f"Hết thời gian chờ ({TIMEOUT}s), đã dừng tác vụ."
+                    # rc 124/137: timeout trong container nổ (= trần tuyệt đối);
+                    # kind "idle": stream im lặng quá lâu (= kẹt)
+                    if res.get("timed_out_kind") == "idle":
+                        reply = (f"Không có tiến trình {IDLE_TIMEOUT}s (có vẻ kẹt), "
+                                 f"đã dừng tác vụ. Thử gửi lại hoặc chia nhỏ yêu cầu.")
+                    else:
+                        reply = (f"Tác vụ chạy quá trần tuyệt đối {TOTAL_TIMEOUT}s, "
+                                 f"đã dừng tác vụ. Task dài thật sự thì tăng "
+                                 f"CLAUDE_TOTAL_TIMEOUT trong .env.")
                 elif rc != 0 and not out:
                     reply = f"Lỗi (exit {rc}):\n{res['err'][-3500:]}"
                 else:
