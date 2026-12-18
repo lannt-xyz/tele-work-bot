@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
@@ -39,6 +40,21 @@ if EXEC_MODE not in ("docker", "direct"):
 UPLOAD_SUBDIR = ".tg-uploads"
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 MAP_FILE = Path(__file__).with_name("sessions.json")
+
+# tin nhắn trạng thái "đang làm việc" (edit liên tục)
+EDIT_INTERVAL = float(os.environ.get("TG_EDIT_INTERVAL", "1.5"))  # giây giữa 2 lần edit
+LIVE_LIMIT = 3800  # trần độ dài tin trạng thái (Telegram: 4096)
+TAIL_LIMIT = 2400  # phần text claude đang viết hiển thị trong tin trạng thái
+
+_STATUS_LABEL = {
+    "requesting": "Đang gọi model...",
+    "thinking": "Đang suy nghĩ...",
+}
+_TOOL_ICON = {
+    "Bash": "💻", "Read": "📖", "Write": "✍️", "Edit": "✏️",
+    "Grep": "🔍", "Glob": "🔍", "Task": "🤖", "WebSearch": "🌐",
+    "WebFetch": "🌐", "NotebookEdit": "📓",
+}
 
 log = logging.getLogger("tg-claude")
 locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # 1 lock / topic
@@ -142,6 +158,236 @@ async def keep_typing(bot, chat_id: int, thread_id: int | None) -> None:
             await asyncio.sleep(4)
     except Exception:  # kể cả CancelledError: dừng im lặng
         return
+
+
+# ---------- tin nhắn trạng thái "đang làm việc" ----------
+def _flat(s: str, n: int) -> str:
+    """Gộp whitespace, cắt ngắn kèm dấu …"""
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _tool_line(name: str, inp) -> str:
+    """Một dòng mô tả công cụ claude đang dùng, ví dụ '💻 npm test'."""
+    icon = _TOOL_ICON.get(name, "🔧")
+    detail = ""
+    if isinstance(inp, dict):
+        for k in ("command", "file_path", "notebook_path", "pattern", "path",
+                  "url", "prompt", "description"):
+            v = inp.get(k)
+            if isinstance(v, str) and v.strip():
+                detail = ": " + _flat(v, 110)
+                break
+    return f"{icon} {_flat(str(name), 30)}{detail}"
+
+
+class LiveStatus:
+    """Một tin nhắn edit liên tục cho biết bot đang làm gì.
+
+    Nhận event từ claude (stream-json) qua feed() — đồng bộ, không await —
+    còn việc gửi/edit Telegram do vòng lặp _tick() đảm nhiệm, bị giới hạn
+    bởi EDIT_INTERVAL để không chạm rate limit.
+    """
+
+    def __init__(self, bot, chat_id: int, thread_id: int | None,
+                 reply_to: int | None, tick: float = 0.5):
+        self._bot = bot
+        self._chat_id = chat_id
+        self._thread_id = thread_id
+        self._reply_to = reply_to
+        self._tick_interval = tick
+        self._t0 = time.monotonic()
+        self._msg_id: int | None = None
+        self._sent = ""
+        self._last_edit = 0.0
+        self._closed = False
+        self._task: asyncio.Task | None = None
+        # trạng thái hiển thị
+        self.phase = "🚀 Đang khởi động Claude..."
+        self.tool = ""
+        self.tail = ""  # text của tin trả lời claude đang viết (hiện tại)
+
+    # --- cập nhật từ event stream (đồng bộ) ---
+    def feed(self, ev: dict) -> None:
+        t = ev.get("type")
+        if t == "system":
+            if ev.get("subtype") == "status" and ev.get("status"):
+                s = str(ev["status"])
+                self.phase = f"📡 {_STATUS_LABEL.get(s, s)}"
+        elif t == "stream_event":
+            e = ev.get("event") or {}
+            et = e.get("type")
+            if et == "message_start":
+                self.tail = ""  # bắt đầu một tin trả lời mới
+            elif et == "content_block_start":
+                cb = e.get("content_block") or {}
+                if cb.get("type") == "tool_use":
+                    self.tool = _tool_line(cb.get("name", "?"), {})
+                    self.phase = "🔧 Đang dùng công cụ..."
+            elif et == "content_block_delta":
+                d = e.get("delta") or {}
+                if d.get("type") == "text_delta":
+                    self.tail += d.get("text", "")
+                    self.phase = "✍️ Đang viết trả lời..."
+        elif t == "assistant":
+            # event đầy đủ: tool_use có input hoàn chỉnh -> mô tả chi tiết hơn
+            for cb in (ev.get("message") or {}).get("content") or []:
+                if cb.get("type") == "tool_use":
+                    self.tool = _tool_line(cb.get("name", "?"), cb.get("input"))
+        elif t == "user":  # tool_result: công cụ đã chạy xong
+            self.tool = ""
+            self.phase = "🤔 Đang xử lý kết quả..."
+
+    def reset(self) -> None:
+        """Xoá vết của lần chạy trước (dùng khi retry với flag còn lại)."""
+        self.phase = "🔁 Thử lại..."
+        self.tool = ""
+        self.tail = ""
+
+    # --- gửi / edit tin nhắn ---
+    def _compose(self) -> str:
+        elapsed = int(time.monotonic() - self._t0)
+        lines = [f"⏳ Đang làm việc · {elapsed}s", self.phase]
+        if self.tool:
+            lines.append(self.tool)
+        if self.tail:
+            lines.append("┄" * 12)
+            lines.append(self.tail[-TAIL_LIMIT:])
+        return "\n".join(lines)[:LIVE_LIMIT]
+
+    async def _tick(self) -> None:
+        while not self._closed:
+            text = self._compose()
+            try:
+                if self._msg_id is None:
+                    m = await self._bot.send_message(
+                        self._chat_id, text,
+                        message_thread_id=self._thread_id,
+                        reply_to_message_id=self._reply_to,
+                        # im lặng: tin trạng thái không đẩy notification,
+                        # edit cũng không notify — chỉ tin trả lời cuối mới ping
+                        disable_notification=True,
+                    )
+                    self._msg_id = m.message_id
+                    self._sent = text
+                    self._last_edit = time.monotonic()
+                elif (text != self._sent
+                        and time.monotonic() - self._last_edit >= EDIT_INTERVAL):
+                    await self._bot.edit_message_text(
+                        text, self._chat_id, self._msg_id
+                    )
+                    self._sent = text
+                    self._last_edit = time.monotonic()
+            except RetryAfter as exc:  # flood limit: ngủ rồi thử lại ở nhịp sau
+                await asyncio.sleep(exc.retry_after + 0.5)
+            except Exception as exc:
+                log.warning("không gửi được tin trạng thái: %s", exc)
+                self._closed = True  # thiếu quyền gì đó -> im lặng mà chạy tiếp
+            await asyncio.sleep(self._tick_interval)
+
+    async def start(self) -> None:
+        self._task = asyncio.create_task(self._tick())
+
+    async def stop(self) -> None:
+        self._closed = True
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def delete_quiet(self) -> None:
+        if self._msg_id is not None:
+            try:
+                await self._bot.delete_message(self._chat_id, self._msg_id)
+            except Exception:
+                pass
+
+
+# ---------- chạy claude dạng stream ----------
+async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
+                            on_event) -> dict:
+    """Chạy lệnh trả về NDJSON (claude --output-format stream-json).
+
+    Đọc từng dòng; với mỗi event JSON hợp lệ gọi on_event(ev) (để cập nhật
+    tin trạng thái). Không huỷ giữa chừng khi readline đang chờ — dùng
+    asyncio.wait với task giữ nguyên để không mất dữ liệu partial.
+
+    Trả về: {rc, result, text, err, timed_out, is_error}
+    - result: trường `result` của event cuối (câu trả lời hoàn chỉnh)
+    - text:   tổng text các tin assistant (phòng khi không có event result)
+    """
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    err_task = asyncio.create_task(proc.stderr.read())
+    result: str | None = None
+    is_error = False
+    text_parts: list[str] = []
+    timed_out = False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    pending: asyncio.Task | None = None
+    try:
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if pending is None:
+                pending = asyncio.ensure_future(proc.stdout.readline())
+            done, _ = await asyncio.wait({pending}, timeout=remaining)
+            if not done:
+                continue  # hết thời gian chờ -> vòng sau thoát
+            line = pending.result()
+            pending = None
+            if not line:
+                break  # EOF: process đã exits
+            s = line.decode(errors="replace").strip()
+            if not s.startswith("{"):
+                continue  # rác trên stdout (log wrapper...), bỏ qua
+            try:
+                ev = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "assistant":
+                for cb in (ev.get("message") or {}).get("content") or []:
+                    if cb.get("type") == "text" and cb.get("text"):
+                        text_parts.append(cb["text"])
+            elif ev.get("type") == "result":
+                r = ev.get("result")
+                result = r if isinstance(r, str) else None
+                is_error = bool(ev.get("is_error"))
+            on_event(ev)
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        rc = await proc.wait()
+        if pending is not None:
+            pending.cancel()
+            try:
+                await pending
+            except (asyncio.CancelledError, Exception):
+                pass
+        err = (await err_task).decode(errors="replace").strip()
+    return {
+        "rc": rc,
+        "result": result,
+        "text": "\n".join(text_parts),
+        "err": err,
+        "timed_out": timed_out,
+        "is_error": is_error,
+    }
 
 
 # ---------- ảnh ----------
@@ -249,32 +495,44 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 prefix = ["docker", "exec", "-w", "/workspace", CONTAINER]
                 cwd = None
 
-            async def claude_run(f: list[str]) -> tuple[int, str, str]:
-                return await run(
-                    *prefix,
-                    "timeout", "-k", "10", str(TIMEOUT),
-                    "claude", "-p", prompt, *f, "--dangerously-skip-permissions",
-                    timeout=TIMEOUT + 30,
-                    cwd=cwd,
+            status = LiveStatus(context.bot, msg.chat_id, tid, msg.message_id)
+
+            async def claude_run(f: list[str]) -> dict:
+                return await run_claude_stream(
+                    [*prefix,
+                     "timeout", "-k", "10", str(TIMEOUT),
+                     "claude", "-p", prompt, *f,
+                     "--output-format", "stream-json", "--verbose",
+                     "--include-partial-messages",
+                     "--dangerously-skip-permissions"],
+                    cwd=cwd, timeout=TIMEOUT + 30, on_event=status.feed,
                 )
 
             typing = asyncio.create_task(keep_typing(context.bot, msg.chat_id, tid))
+            await status.start()
             try:
-                rc, out, err = await claude_run(flag)
+                res = await claude_run(flag)
+                out = res["result"] or res["text"] or status.tail.strip()
                 # claude đã chạy nhưng lỗi (không phải lỗi docker/timeout): trạng
                 # thái session có thể lệch với cờ đang dùng -> thử lại một lần
                 # với flag còn lại (--resume <-> --session-id) để tự chữa.
-                if rc not in (0, 124, 137, 125, 126, 127) and not out:
+                # Hết deadline nội bộ (timed_out) thì không retry.
+                if (res["rc"] not in (0, 124, 137, 125, 126, 127)
+                        and not res["timed_out"] and not out):
+                    status.reset()
                     other = ["--session-id", sid] if sess["started"] else ["--resume", sid]
-                    rc2, out2, err2 = await claude_run(other)
-                    if rc2 in (0, 124, 137) or out2:
-                        rc, out, err = rc2, out2, err2
-                if rc in (0, 124, 137) or out:  # claude đã chạy -> session tồn tại
+                    res2 = await claude_run(other)
+                    out2 = res2["result"] or res2["text"] or status.tail.strip()
+                    if res2["rc"] in (0, 124, 137) or out2:
+                        res, out = res2, out2
+                rc = res["rc"]
+                # claude đã chạy (kể cả bị deadline giết) -> session tồn tại
+                if rc in (0, 124, 137) or res["timed_out"] or out:
                     mark_started(key, sid)
-                if rc in (124, 137):
+                if res["timed_out"] or rc in (124, 137):
                     reply = f"Hết thời gian chờ ({TIMEOUT}s), đã dừng tác vụ."
                 elif rc != 0 and not out:
-                    reply = f"Lỗi (exit {rc}):\n{err[-3500:]}"
+                    reply = f"Lỗi (exit {rc}):\n{res['err'][-3500:]}"
                 else:
                     reply = out or "(Không có output)"
             except asyncio.TimeoutError:
@@ -285,6 +543,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 reply = f"Lỗi thực thi: {exc}"
             finally:
                 typing.cancel()
+                await status.stop()
+                await status.delete_quiet()  # tin trạng thái chỉ để báo tiến độ
 
         await say(reply)
 
