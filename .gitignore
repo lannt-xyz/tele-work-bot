@@ -1,8 +1,14 @@
 __pycache__/
 *.pyc
 .env
+.env.bk
 
 # trạng thái runtime
 sessions.json
 sessions.json.tmp
 .tg-uploads/
+
+workspace/
+.claude/
+.config/
+.gh-config/
