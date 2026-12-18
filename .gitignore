@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.env
+
+# trạng thái runtime
+sessions.json
+sessions.json.tmp
+.tg-uploads/
