@@ -1,6 +1,12 @@
-"""Cầu nối Telegram Forum Topics -> Claude Code (docker exec).
+"""Cầu nối Telegram Forum Topics -> Claude Code.
 
 Mỗi Topic (chat_id:thread_id) = 1 session Claude Code riêng.
+
+Hai chế độ chạy qua CLAUDE_EXEC_MODE:
+- "docker" (mặc định): bot chạy trên host, gọi `docker exec` vào container
+  claude (vd claude-cli-basalt).
+- "direct": bot và claude CLI cùng một container (image tele-work-bot),
+  gọi `claude` trực tiếp với cwd = HOST_WORKSPACE.
 """
 import asyncio
 import json
@@ -24,6 +30,11 @@ HOST_WORKSPACE = Path(os.environ["HOST_WORKSPACE"]).resolve()
 BASALT_ADDR = os.environ.get("BASALT_ADDR", "").strip()  # vd "basalt-qwen4:8080"; trống = bỏ qua
 TIMEOUT = int(os.environ.get("CLAUDE_TIMEOUT", "600"))  # giây, tính trong container
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
+EXEC_MODE = os.environ.get("CLAUDE_EXEC_MODE", "docker").strip().lower()
+if EXEC_MODE not in ("docker", "direct"):
+    raise SystemExit(
+        f"CLAUDE_EXEC_MODE phải là 'docker' hoặc 'direct' (nhận được: {EXEC_MODE!r})"
+    )
 
 UPLOAD_SUBDIR = ".tg-uploads"
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
@@ -69,9 +80,10 @@ def mark_started(key: str, sid: str) -> None:
 
 
 # ---------- chạy lệnh ----------
-async def run(*cmd: str, timeout: float) -> tuple[int, str, str]:
+async def run(*cmd: str, timeout: float, cwd: str | None = None) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
+        cwd=cwd,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -90,23 +102,30 @@ async def run(*cmd: str, timeout: float) -> tuple[int, str, str]:
 
 
 async def preflight() -> str | None:
-    """Trả về thông báo lỗi nếu container/basalt chưa sẵn sàng, ngược lại None."""
-    try:
-        rc, out, _ = await run(
-            "docker", "inspect", "-f", "{{.State.Running}}", CONTAINER, timeout=10
-        )
-    except asyncio.TimeoutError:
-        return "Docker không phản hồi."
-    if rc != 0 or out != "true":
-        return f"Container {CONTAINER} không chạy."
+    """Trả về thông báo lỗi nếu môi trường chưa sẵn sàng, ngược lại None."""
+    if EXEC_MODE == "direct":
+        # đã đang ở trong container có claude -> chỉ kiểm tra binary có mặt
+        try:
+            rc, _, _ = await run("bash", "-c", "command -v claude", timeout=5)
+        except asyncio.TimeoutError:
+            rc = 1
+        if rc != 0:
+            return "Claude CLI không tìm thấy trong container này."
+    else:
+        try:
+            rc, out, _ = await run(
+                "docker", "inspect", "-f", "{{.State.Running}}", CONTAINER, timeout=10
+            )
+        except asyncio.TimeoutError:
+            return "Docker không phản hồi."
+        if rc != 0 or out != "true":
+            return f"Container {CONTAINER} không chạy."
     if BASALT_ADDR:
         host, _, port = BASALT_ADDR.partition(":")
+        probe = ("timeout", "3", "bash", "-c", f"exec 3<>/dev/tcp/{host}/{port}")
+        cmd = probe if EXEC_MODE == "direct" else ("docker", "exec", CONTAINER, *probe)
         try:
-            rc, _, _ = await run(
-                "docker", "exec", CONTAINER, "timeout", "3",
-                "bash", "-c", f"exec 3<>/dev/tcp/{host}/{port}",
-                timeout=8,
-            )
+            rc, _, _ = await run(*cmd, timeout=8)
         except asyncio.TimeoutError:
             rc = 1
         if rc != 0:
@@ -142,7 +161,9 @@ async def save_image(msg, thread_id: int) -> str | None:
     target_dir.mkdir(parents=True, exist_ok=True)
     name = f"{item.file_unique_id}{ext}"
     await tg_file.download_to_drive(custom_path=target_dir / name)
-    return f"/workspace/{UPLOAD_SUBDIR}/{thread_id}/{name}"
+    if EXEC_MODE == "direct":
+        return str(target_dir / name)  # cùng filesystem: đường dẫn tuyệt đối thật
+    return f"/workspace/{UPLOAD_SUBDIR}/{thread_id}/{name}"  # đường dẫn trong container claude
 
 
 # ---------- handler ----------
@@ -221,12 +242,20 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             sid = sess["id"]
             flag = ["--resume", sid] if sess["started"] else ["--session-id", sid]
 
+            if EXEC_MODE == "direct":
+                prefix: list[str] = []  # claude CLI nằm sẵn trong container này
+                cwd = str(HOST_WORKSPACE)
+            else:
+                prefix = ["docker", "exec", "-w", "/workspace", CONTAINER]
+                cwd = None
+
             async def claude_run(f: list[str]) -> tuple[int, str, str]:
                 return await run(
-                    "docker", "exec", "-w", "/workspace", CONTAINER,
+                    *prefix,
                     "timeout", "-k", "10", str(TIMEOUT),
                     "claude", "-p", prompt, *f, "--dangerously-skip-permissions",
                     timeout=TIMEOUT + 30,
+                    cwd=cwd,
                 )
 
             typing = asyncio.create_task(keep_typing(context.bot, msg.chat_id, tid))
