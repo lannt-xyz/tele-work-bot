@@ -41,6 +41,10 @@ bot chuyển cho claude CLI chạy trong Docker và trả kết quả về đún
   giết khi stream **im lặng** `CLAUDE_IDLE_TIMEOUT` giây (mặc định 600 → coi
   như kẹt) hoặc chạm trần tuyệt đối `CLAUDE_TOTAL_TIMEOUT` giây mỗi lượt (mặc
   định 3600 — bọc `timeout -k 10 N` trong container + backstop `N+30` trong bot).
+- **Log task**: lượt claude nào có dùng tool thao tác (Edit/Write/Bash/Task...)
+  hoặc bị timeout được ghi 1 dòng JSONL vào `<workspace>/.tg-logs/tasks.jsonl`:
+  yêu cầu (`task`), tóm tắt kết quả (`summary`), token tiêu thụ, thời lượng,
+  công cụ đã dùng. Hỏi đáp thuần (chỉ đọc/tìm kiếm, không timeout) không ghi.
 - **Tự chữa session**: claude lỗi (không phải lỗi docker/timeout) → thử lại một lần
   với flag còn lại (`--session-id` ↔ `--resume`); `/new` giữa lúc đang chạy không
   làm hỏng session của tin khác.
@@ -66,7 +70,7 @@ xem mục "Chạy không cần Docker" và plan chi tiết ở [`plans/ke-hoach-
 | File | Vai trò |
 |---|---|
 | `bot.py` | cầu nối Telegram → claude CLI (một file, không phụ thuộc project khác) |
-| `test_bot.py` | 56 unit test, không cần Docker/PTB thật để chạy |
+| `test_bot.py` | 62 unit test, không cần Docker/PTB thật để chạy |
 | `Dockerfile` | image `node:22-bookworm-slim` + claude CLI + python venv + PTB |
 | `docker-compose.yml` | chạy 1 service, mount workspace + volume `~/.claude` |
 | `.env.example` | mẫu biến môi trường → copy thành `.env` |
@@ -121,7 +125,7 @@ docker compose exec tele-work-bot /opt/venv/bin/python -m unittest test_bot -v  
 
 | Mount trong container | Nguồn | Ghi chú |
 |---|---|---|
-| `/workspace` | bind mount từ `WORKSPACE_DIR` trên host | code + `.tg-uploads/` (ảnh Telegram). UID user host nên là 1000 để claude (chạy uid 1000) ghi được |
+| `/workspace` | bind mount từ `WORKSPACE_DIR` trên host | code + `.tg-uploads/` (ảnh Telegram) + `.tg-logs/tasks.jsonl` (log task). UID user host nên là 1000 để claude (chạy uid 1000) ghi được |
 | `/home/node` | volume `claude-home` | `~/.claude` (session `--resume`, projects) + `~/.claude.json`. **Mất volume = mất hội thoại**, đừng xoá volume khi không muốn reset |
 | `sessions.json` | nằm trong repo trên host | map Topic → session_id; xoá file hoặc nhắn `/new` trong Topic để reset |
 
