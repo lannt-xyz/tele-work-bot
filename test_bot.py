@@ -164,21 +164,26 @@ class ClaudeRunner:
     """
 
     def __init__(self, results=None, inspect_rc=0, inspect_out="true",
-                 basalt_rc=0, delay=0.0):
+                 basalt_rc=0, claude_bin_rc=0, delay=0.0):
         self.results = list(results or [])
         self.inspect_rc = inspect_rc
         self.inspect_out = inspect_out
         self.basalt_rc = basalt_rc
+        self.claude_bin_rc = claude_bin_rc
         self.delay = delay
         self.claude_calls = []
+        self.claude_cwds = []
 
-    async def __call__(self, *cmd, timeout):
+    async def __call__(self, *cmd, timeout, cwd=None):
         if "inspect" in cmd:
             return (self.inspect_rc, self.inspect_out, "")
         if any("/dev/tcp/" in a for a in cmd):  # check basalt trong preflight
             return (self.basalt_rc, "", "")
+        if any("command -v claude" in a for a in cmd):  # preflight direct mode
+            return (self.claude_bin_rc, "", "")
         if "claude" in cmd:
             self.claude_calls.append(list(cmd))
+            self.claude_cwds.append(cwd)
             if self.delay:
                 await asyncio.sleep(self.delay)  # chỉ làm chậm phần claude
             return self.results.pop(0) if self.results else (0, "ok", "")
@@ -342,6 +347,43 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Hết thời gian chờ", msg.replies[0])
             self.assertTrue(bot.get_session(self.key_of(msg))["started"])
 
+    # ---------- chế độ chạy: docker exec vs direct ----------
+    async def test_docker_mode_uses_docker_exec(self):
+        msg = FakeMessage(text="hi")
+        runner = ClaudeRunner()
+        await self.run_handle(FakeUpdate(msg), runner)
+        call = runner.claude_calls[0]
+        self.assertEqual(call[:3], ["docker", "exec", "-w"])
+        self.assertIn(bot.CONTAINER, call)
+        self.assertEqual(runner.claude_cwds, [None])
+
+    async def test_direct_mode_runs_claude_without_docker(self):
+        msg = FakeMessage(text="hi")
+        runner = ClaudeRunner()
+        with mock.patch.object(bot, "EXEC_MODE", "direct"):
+            await self.run_handle(FakeUpdate(msg), runner)
+        call = runner.claude_calls[0]
+        self.assertEqual(call[0], "timeout")  # không còn docker exec
+        self.assertNotIn("docker", call)
+        self.assertNotIn(bot.CONTAINER, call)
+        self.assertEqual(runner.claude_cwds, [str(bot.HOST_WORKSPACE)])
+
+    async def test_direct_mode_preflight_claude_missing(self):
+        msg = FakeMessage(text="hi")
+        runner = ClaudeRunner(claude_bin_rc=1)
+        with mock.patch.object(bot, "EXEC_MODE", "direct"):
+            await self.run_handle(FakeUpdate(msg), runner)
+        self.assertEqual(runner.claude_calls, [])
+        self.assertIn("không tìm thấy", msg.replies[0])
+
+    async def test_direct_mode_image_path_is_absolute(self):
+        msg = FakeMessage(photo=[FakePhoto(b"big", "uid-big")])
+        runner = ClaudeRunner()
+        with mock.patch.object(bot, "EXEC_MODE", "direct"):
+            await self.run_handle(FakeUpdate(msg), runner)
+        expect = str(self.ws / ".tg-uploads" / "7" / "uid-big.jpg")
+        self.assertIn(expect, runner.prompts()[0])
+
     # ---------- preflight ----------
     async def test_preflight_container_down(self):
         msg = FakeMessage(text="hi")
@@ -488,6 +530,12 @@ class RunHelperTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.TimeoutError):
             await bot.run("sleep", "30", timeout=0.3)
         self.assertLess(time.monotonic() - t0, 5)  # không chờ đủ 30s
+
+    async def test_run_cwd(self):
+        d = str(Path(tempfile.mkdtemp()).resolve())
+        rc, out, err = await bot.run("pwd", timeout=10, cwd=d)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, d)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 # Kế hoạch: điều khiển Claude Code (basalt) từ điện thoại qua Telegram Forum Topics
 
 Bản đầy đủ, đã sửa qua 2 vòng review. Chạy local trên máy host (cùng máy với GPU/basalt), không dùng Pi.
+Từ bản này có thêm gói Docker: 1 image chứa cả bot lẫn claude CLI (mục 8), chạy chế độ cũ trên host vẫn hỗ trợ.
 
 ## 1. Kiến trúc
 
@@ -8,6 +9,7 @@ Bản đầy đủ, đã sửa qua 2 vòng review. Chạy local trên máy host 
 - **Cầu nối `bot.py`** (chạy trên host): nhận text và ảnh, kiểm tra `ALLOWED_USER_ID`, lưu ảnh vào thư mục workspace trên host (đã mount vào `/workspace`), rồi `docker exec` vào container `claude-cli-basalt`.
 - **Agent `claude-cli-basalt`:** chạy non-root (1000:1000), cwd `/workspace`, dùng `--session-id` ở lượt đầu và `--resume` ở các lượt sau, kèm `--dangerously-skip-permissions`. Đọc ảnh trực tiếp bằng vision của basalt.
 - **Vì sao không dùng Pi:** GPU phải bật mới chạy được basalt, nên tách CLI sang Pi không thêm lợi ích gì, chỉ thêm một điểm hỏng. Container đã cô lập sẵn.
+- **Đóng gói Docker (khuyến nghị):** image `tele-work-bot` chứa cả bot lẫn claude CLI, chạy `CLAUDE_EXEC_MODE=direct` — gọi `claude` trực tiếp trong cùng container, không cần container claude riêng (mục 8 + `README.md`). Kiến trúc `docker exec` ở trên là chế độ cũ, vẫn chạy được với `CLAUDE_EXEC_MODE=docker`.
 
 ## 2. Các điểm đã sửa so với bản đầu
 
@@ -26,6 +28,7 @@ Bản đầy đủ, đã sửa qua 2 vòng review. Chạy local trên máy host 
 | Claude lỗi giữa chừng tạo session nhưng `started=false` → lần sau `--session-id` kẹt | Claude lỗi mà không phải lỗi docker → tự chạy lại một lần với flag còn lại |
 | `/start` và lệnh lạ khác bị gửi thẳng cho Claude | `/start` → trợ giúp; lệnh `/...` khác → báo không hỗ trợ, không gọi claude |
 | Nhiều chunk trả lời dài gửi liên tiếp dễ dính 429 | Ngủ 0.6s giữa các chunk; dính `RetryAfter` thì ngủ đúng `retry_after` rồi gửi lại |
+| Triển khai thủ công: venv + systemd + container claude tự tạo | Gói 1 Docker image chứa bot + claude CLI (`CLAUDE_EXEC_MODE=direct`), chạy bằng docker compose (mục 8) |
 
 ## 3. Triển khai
 
@@ -127,9 +130,15 @@ journalctl -u claude-tg-bot -f
 ## 4. `bot.py`
 
 ```python
-"""Cầu nối Telegram Forum Topics -> Claude Code (docker exec).
+"""Cầu nối Telegram Forum Topics -> Claude Code.
 
 Mỗi Topic (chat_id:thread_id) = 1 session Claude Code riêng.
+
+Hai chế độ chạy qua CLAUDE_EXEC_MODE:
+- "docker" (mặc định): bot chạy trên host, gọi `docker exec` vào container
+  claude (vd claude-cli-basalt).
+- "direct": bot và claude CLI cùng một container (image tele-work-bot),
+  gọi `claude` trực tiếp với cwd = HOST_WORKSPACE.
 """
 import asyncio
 import json
@@ -153,6 +162,11 @@ HOST_WORKSPACE = Path(os.environ["HOST_WORKSPACE"]).resolve()
 BASALT_ADDR = os.environ.get("BASALT_ADDR", "").strip()  # vd "basalt-qwen4:8080"; trống = bỏ qua
 TIMEOUT = int(os.environ.get("CLAUDE_TIMEOUT", "600"))  # giây, tính trong container
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
+EXEC_MODE = os.environ.get("CLAUDE_EXEC_MODE", "docker").strip().lower()
+if EXEC_MODE not in ("docker", "direct"):
+    raise SystemExit(
+        f"CLAUDE_EXEC_MODE phải là 'docker' hoặc 'direct' (nhận được: {EXEC_MODE!r})"
+    )
 
 UPLOAD_SUBDIR = ".tg-uploads"
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
@@ -198,9 +212,10 @@ def mark_started(key: str, sid: str) -> None:
 
 
 # ---------- chạy lệnh ----------
-async def run(*cmd: str, timeout: float) -> tuple[int, str, str]:
+async def run(*cmd: str, timeout: float, cwd: str | None = None) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
+        cwd=cwd,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -219,23 +234,30 @@ async def run(*cmd: str, timeout: float) -> tuple[int, str, str]:
 
 
 async def preflight() -> str | None:
-    """Trả về thông báo lỗi nếu container/basalt chưa sẵn sàng, ngược lại None."""
-    try:
-        rc, out, _ = await run(
-            "docker", "inspect", "-f", "{{.State.Running}}", CONTAINER, timeout=10
-        )
-    except asyncio.TimeoutError:
-        return "Docker không phản hồi."
-    if rc != 0 or out != "true":
-        return f"Container {CONTAINER} không chạy."
+    """Trả về thông báo lỗi nếu môi trường chưa sẵn sàng, ngược lại None."""
+    if EXEC_MODE == "direct":
+        # đã đang ở trong container có claude -> chỉ kiểm tra binary có mặt
+        try:
+            rc, _, _ = await run("bash", "-c", "command -v claude", timeout=5)
+        except asyncio.TimeoutError:
+            rc = 1
+        if rc != 0:
+            return "Claude CLI không tìm thấy trong container này."
+    else:
+        try:
+            rc, out, _ = await run(
+                "docker", "inspect", "-f", "{{.State.Running}}", CONTAINER, timeout=10
+            )
+        except asyncio.TimeoutError:
+            return "Docker không phản hồi."
+        if rc != 0 or out != "true":
+            return f"Container {CONTAINER} không chạy."
     if BASALT_ADDR:
         host, _, port = BASALT_ADDR.partition(":")
+        probe = ("timeout", "3", "bash", "-c", f"exec 3<>/dev/tcp/{host}/{port}")
+        cmd = probe if EXEC_MODE == "direct" else ("docker", "exec", CONTAINER, *probe)
         try:
-            rc, _, _ = await run(
-                "docker", "exec", CONTAINER, "timeout", "3",
-                "bash", "-c", f"exec 3<>/dev/tcp/{host}/{port}",
-                timeout=8,
-            )
+            rc, _, _ = await run(*cmd, timeout=8)
         except asyncio.TimeoutError:
             rc = 1
         if rc != 0:
@@ -271,7 +293,9 @@ async def save_image(msg, thread_id: int) -> str | None:
     target_dir.mkdir(parents=True, exist_ok=True)
     name = f"{item.file_unique_id}{ext}"
     await tg_file.download_to_drive(custom_path=target_dir / name)
-    return f"/workspace/{UPLOAD_SUBDIR}/{thread_id}/{name}"
+    if EXEC_MODE == "direct":
+        return str(target_dir / name)  # cùng filesystem: đường dẫn tuyệt đối thật
+    return f"/workspace/{UPLOAD_SUBDIR}/{thread_id}/{name}"  # đường dẫn trong container claude
 
 
 # ---------- handler ----------
@@ -350,12 +374,20 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             sid = sess["id"]
             flag = ["--resume", sid] if sess["started"] else ["--session-id", sid]
 
+            if EXEC_MODE == "direct":
+                prefix: list[str] = []  # claude CLI nằm sẵn trong container này
+                cwd = str(HOST_WORKSPACE)
+            else:
+                prefix = ["docker", "exec", "-w", "/workspace", CONTAINER]
+                cwd = None
+
             async def claude_run(f: list[str]) -> tuple[int, str, str]:
                 return await run(
-                    "docker", "exec", "-w", "/workspace", CONTAINER,
+                    *prefix,
                     "timeout", "-k", "10", str(TIMEOUT),
                     "claude", "-p", prompt, *f, "--dangerously-skip-permissions",
                     timeout=TIMEOUT + 30,
+                    cwd=cwd,
                 )
 
             typing = asyncio.create_task(keep_typing(context.bot, msg.chat_id, tid))
@@ -447,7 +479,7 @@ Biến môi trường:
 
 ## 7. Unit tests
 
-`test_bot.py` — 28 test, chạy từ thư mục này:
+`test_bot.py` — 33 test, chạy từ thư mục này:
 
 ```bash
 python3 -m unittest test_bot -v   # cần Python >= 3.10
@@ -455,4 +487,27 @@ python3 -m unittest test_bot -v   # cần Python >= 3.10
 
 - Không cần cài `python-telegram-bot` để chạy test: nếu thiếu, package `telegram` được stub ngay trong `test_bot.py` (test chỉ kiểm tra logic bot, không kiểm thử thư viện). Khi chạy bot thật thì vẫn cần cài PTB >= 21.
 - `bot.run` được thay bằng `ClaudeRunner` (script kết quả theo thứ tự, ghi lại argv của `claude`) nên không cần Docker/container thật.
-- Độ phủ: vòng đời session (`sessions.json`, `/new`, `mark_started` không hồi sinh key đã xoá), luồng `--session-id` → `--resume`, tự chữa flag khi claude lỗi (thử lại flag còn lại, không retry với rc 124/125/126/127/137), preflight container/basalt, lưu ảnh (photo lớn nhất, document image, lỗi tải ảnh), kiểm soát truy cập (user/group), chunk 3900 ký tự + `RetryAfter`, xếp hàng theo lock topic, race `/new` giữa lúc tin đang chạy, và `run()` với process thật (echo + timeout kill).
+- Độ phủ: vòng đời session (`sessions.json`, `/new`, `mark_started` không hồi sinh key đã xoá), luồng `--session-id` → `--resume`, tự chữa flag khi claude lỗi (thử lại flag còn lại, không retry với rc 124/125/126/127/137), preflight cả 2 chế độ (container/basalt/claude-binary), lưu ảnh (photo lớn nhất, document image, lỗi tải ảnh, đường dẫn direct mode), kiểm soát truy cập (user/group), chunk 3900 ký tự + `RetryAfter`, xếp hàng theo lock topic, race `/new` giữa lúc tin đang chạy, và `run()` với process thật (echo + timeout kill + cwd).
+
+## 8. Đóng gói Docker
+
+Image `tele-work-bot` (`Dockerfile`) chứa trọn bộ, không cần container claude riêng:
+
+- **bot.py**: python 3.11 (Debian bookworm) chạy trong venv `/opt/venv` + `python-telegram-bot>=21`.
+- **claude CLI**: `npm install -g @anthropic-ai/claude-code` trên node 22 (ghim phiên bản nếu muốn build lặp lại y hệt).
+- Bot chạy `CLAUDE_EXEC_MODE=direct`: gọi `timeout -k 10 N claude ...` trực tiếp, cwd `/workspace`, user non-root `node` (uid 1000) — khớp UID user host để ghi được `.tg-uploads`.
+
+Chạy:
+
+```bash
+cp .env.example .env && chmod 600 .env   # điền TELEGRAM_*, ANTHROPIC_* (cấu hình basalt copy từ claude-cli-basalt cũ), WORKSPACE_DIR
+docker compose up -d --build
+docker compose logs -f
+```
+
+- **Volumes:** `WORKSPACE_DIR` (host) → `/workspace` (code + `.tg-uploads`); volume `claude-home` → `/home/node` chứa `~/.claude` (session `--resume`) + `~/.claude.json` — đừng `down -v` nếu muốn giữ hội thoại.
+- **Network basalt:** nếu basalt ở stack/network khác, mở 2 dòng `networks:` trong `docker-compose.yml` và trỏ `ANTHROPIC_BASE_URL` + `BASALT_ADDR` theo network đó.
+- **Preflight direct mode:** kiểm tra `command -v claude` + TCP tới `BASALT_ADDR` (nếu đặt), báo ngay trong Topic.
+- **Update:** `docker compose up -d --build` (claude CLI mới nhất mỗi lần build trừ khi ghim version).
+
+Tài liệu người dùng đầy đủ (bảng biến môi trường, troubleshooting, bảo mật, chạy không cần Docker): `README.md`.
