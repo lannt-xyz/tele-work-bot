@@ -1,9 +1,3 @@
-# tele-work-bot: cầu nối Telegram Forum Topics <-> Claude Code (1 image, direct mode).
-#
-# Cách dùng:
-#   cp .env.example .env      # rồi điền token/user id/ANTHROPIC_*
-#   docker compose up -d --build
-#   docker compose logs -f
 services:
   tele-work-bot:
     build: .
@@ -15,14 +9,15 @@ services:
       CLAUDE_EXEC_MODE: direct   # claude CLI nằm sẵn trong image -> chạy trực tiếp
       HOST_WORKSPACE: /workspace
     volumes:
-      - ${WORKSPACE_DIR:-./workspace}:/workspace  # thư mục code trên host + .tg-uploads
-      - claude-home:/home/node                    # ~/.claude (session) + ~/.claude.json
-    # Nếu basalt chạy ở docker network khác (vd stack riêng), cho service này
-    # tham gia cùng network để ANTHROPIC_BASE_URL gọi được:
-    # networks:
-    #   - basalt-net
-# networks:
-#   basalt-net:
-#     external: true
-volumes:
-  claude-home:
+      - ./workspace:/workspace:rw          # workspace (topic cache, logs, ...)
+      - .claude:/home/node/.claude:rw          # claude CLI cache
+      - .config:/home/node/.config:rw          # claude CLI config
+      - .gh-config:/home/node/.config/gh:rw   # gh CLI config
+      - ~/.netrc:/home/node/.netrc:rw                  # gh CLI auth
+      - ~/.ssh:/home/node/.ssh:rw                      # ssh keys
+    networks:
+      - ai-hub
+
+networks:
+  ai-hub:
+    external: true
