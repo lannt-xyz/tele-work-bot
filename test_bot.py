@@ -200,6 +200,11 @@ class ClaudeRunner:
         self.delay = delay
         self.claude_calls = []
         self.claude_cwds = []
+        # dữ liệu stream trả thêm (cho test log task)
+        self.stream_tools = []
+        self.stream_usage = None
+        self.stream_turns = None
+        self.stream_elapsed = 0.0
 
     async def __call__(self, *cmd, timeout, cwd=None):
         # phần preflight vẫn đi qua bot.run
@@ -227,6 +232,11 @@ class ClaudeRunner:
             "timed_out": rc in (124, 137),
             "timed_out_kind": "total" if rc in (124, 137) else None,
             "is_error": False,
+            "tools": self.stream_tools,
+            "usage": self.stream_usage,
+            "num_turns": self.stream_turns,
+            "cost_usd": None,
+            "elapsed": self.stream_elapsed,
         }
 
     def prompts(self):
@@ -730,11 +740,130 @@ class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["timed_out"])
         self.assertEqual(res["timed_out_kind"], "total")
 
+    async def test_extracts_tools_usage_and_elapsed(self):
+        script = (
+            "import json\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','name':'Edit','input':{}}]}}), flush=True)\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','name':'Bash','input':{}},{"
+            "'type':'text','text':'ok'}]}}), flush=True)\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','name':'Edit','input':{}}]}}), flush=True)\n"
+            "print(json.dumps({'type':'result','result':'done',"
+            "'usage':{'input_tokens':12,'output_tokens':7,"
+            "'cache_read_input_tokens':3},"
+            "'num_turns':2,'total_cost_usd':0.01}), flush=True)\n"
+        )
+        res, _ = await self._run(script)
+        self.assertEqual(res["tools"], ["Edit", "Bash"])  # khử trùng, giữ thứ tự
+        self.assertEqual(res["usage"]["input_tokens"], 12)
+        self.assertEqual(res["num_turns"], 2)
+        self.assertEqual(res["cost_usd"], 0.01)
+        self.assertGreaterEqual(res["elapsed"], 0)
+
     async def test_empty_output(self):
         res, _ = await self._run("pass")
         self.assertEqual(res["rc"], 0)
         self.assertIsNone(res["result"])
         self.assertEqual(res["text"], "")
+
+
+class TaskLogTest(unittest.IsolatedAsyncioTestCase):
+    """Log task JSONL: chỉ ghi lượt "làm task", hỏi đáp thuần không ghi."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="tg-claude-tasklog-"))
+        self.ws = self.tmp / "ws"
+        self.ws.mkdir()
+        for attr, val in (("MAP_FILE", self.tmp / "sessions.json"),
+                          ("HOST_WORKSPACE", self.ws)):
+            p = mock.patch.object(bot, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        bot.locks.clear()
+
+    def entries(self):
+        path = bot.task_log_path()
+        if not path.exists():
+            return []
+        return [json.loads(l) for l in
+                path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    async def run_one(self, runner, msg):
+        ctx = FakeContext()
+        with mock.patch.object(bot, "run", runner), \
+                mock.patch.object(bot, "run_claude_stream", runner.stream):
+            await bot.handle(FakeUpdate(msg), ctx)
+        return ctx
+
+    async def test_task_turn_logged_with_usage_and_duration(self):
+        runner = ClaudeRunner()
+        runner.stream_tools = ["Edit", "Bash"]
+        runner.stream_usage = {"input_tokens": 100, "output_tokens": 50,
+                               "cache_read_input_tokens": 10,
+                               "cache_creation_input_tokens": 5}
+        runner.stream_turns = 4
+        runner.stream_elapsed = 3.2
+        msg = FakeMessage(text="sửa file A rồi chạy test giùm tôi")
+        await self.run_one(runner, msg)
+        es = self.entries()
+        self.assertEqual(len(es), 1)
+        e = es[0]
+        self.assertEqual(e["task"], "sửa file A rồi chạy test giùm tôi")
+        self.assertEqual(e["summary"], "ok")  # out mặc định của ClaudeRunner
+        self.assertEqual(e["tokens_in"], 100)
+        self.assertEqual(e["tokens_out"], 50)
+        self.assertEqual(e["cache_read"], 10)
+        self.assertEqual(e["cache_write"], 5)
+        self.assertEqual(e["duration_s"], 3.2)
+        self.assertEqual(e["turns"], 4)
+        self.assertEqual(e["tools"], ["Edit", "Bash"])
+        self.assertEqual(e["rc"], 0)
+        self.assertFalse(e["timed_out"])
+        self.assertEqual(e["chat_id"], msg.chat_id)
+        self.assertEqual(e["topic_id"], msg.message_thread_id)
+        self.assertIn("session_id", e)
+        self.assertIn("ts", e)
+
+    async def test_long_task_truncated(self):
+        runner = ClaudeRunner()
+        runner.stream_tools = ["Write"]
+        msg = FakeMessage(text="làm " + "x" * 500)
+        await self.run_one(runner, msg)
+        e = self.entries()[0]
+        self.assertLessEqual(len(e["task"]), 200)
+        self.assertTrue(e["task"].endswith("…"))
+
+    async def test_qa_not_logged(self):
+        # tool chỉ đọc/tìm -> hỏi đáp, không ghi
+        r1 = ClaudeRunner()
+        r1.stream_tools = ["Read", "Grep"]
+        await self.run_one(r1, FakeMessage(text="hàm này làm gì?", chat_id=-11))
+        # không dùng tool nào (trả lời text thuần) -> không ghi
+        r2 = ClaudeRunner()
+        await self.run_one(r2, FakeMessage(text="hello", chat_id=-12))
+        self.assertEqual(self.entries(), [])
+
+    async def test_timeout_turn_logged(self):
+        runner = ClaudeRunner([(137, "", "")])
+        runner.stream_tools = ["Bash"]
+        runner.stream_elapsed = 601.0
+        await self.run_one(runner, FakeMessage(text="review PR 73", chat_id=-13))
+        es = self.entries()
+        self.assertEqual(len(es), 1)
+        self.assertTrue(es[0]["timed_out"])
+        self.assertEqual(es[0]["rc"], 137)
+        self.assertEqual(es[0]["duration_s"], 601.0)
+
+    async def test_log_failure_does_not_break_reply(self):
+        runner = ClaudeRunner()
+        runner.stream_tools = ["Edit"]
+        msg = FakeMessage(text="viết cho tôi tập script", chat_id=-14)
+        with mock.patch.object(bot, "append_task_log",
+                               side_effect=OSError("đầy đĩa")):
+            await self.run_one(runner, msg)
+        self.assertEqual(msg.replies, ["ok"])  # vẫn trả lời bình thường
 
 
 class LiveStatusTest(unittest.IsolatedAsyncioTestCase):
