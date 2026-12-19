@@ -29,7 +29,12 @@ ALLOWED_CHAT_ID = int(_chat) if _chat else None  # tuỳ chọn: khoá vào đú
 CONTAINER = os.environ.get("CLAUDE_CONTAINER", "claude-cli-basalt")
 HOST_WORKSPACE = Path(os.environ["HOST_WORKSPACE"]).resolve()
 BASALT_ADDR = os.environ.get("BASALT_ADDR", "").strip()  # vd "basalt-qwen4:8080"; trống = bỏ qua
-TIMEOUT = int(os.environ.get("CLAUDE_TIMEOUT", "600"))  # giây, tính trong container
+# idle timeout: stream im lặng quá số giây này -> coi như kẹt, giết.
+# Key cũ CLAUDE_TIMEOUT vẫn được đọc (thành idle) để tương thích .env hiện có.
+_idle_env = os.environ.get("CLAUDE_IDLE_TIMEOUT", "").strip()
+IDLE_TIMEOUT = int(_idle_env) if _idle_env else int(os.environ.get("CLAUDE_TIMEOUT", "600"))
+# trần tuyệt đối mỗi lượt: phòng loop vô hạn vẫn nhả event đều đều
+TOTAL_TIMEOUT = int(os.environ.get("CLAUDE_TOTAL_TIMEOUT", "3600"))
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
 EXEC_MODE = os.environ.get("CLAUDE_EXEC_MODE", "docker").strip().lower()
 if EXEC_MODE not in ("docker", "direct"):
@@ -38,6 +43,7 @@ if EXEC_MODE not in ("docker", "direct"):
     )
 
 UPLOAD_SUBDIR = ".tg-uploads"
+LOG_SUBDIR = ".tg-logs"  # log task: <workspace>/.tg-logs/tasks.jsonl (JSONL)
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 MAP_FILE = Path(__file__).with_name("sessions.json")
 
@@ -306,17 +312,28 @@ class LiveStatus:
 
 
 # ---------- chạy claude dạng stream ----------
-async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
-                            on_event) -> dict:
+async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float,
+                            on_event, max_total: float | None = None) -> dict:
     """Chạy lệnh trả về NDJSON (claude --output-format stream-json).
 
     Đọc từng dòng; với mỗi event JSON hợp lệ gọi on_event(ev) (để cập nhật
     tin trạng thái). Không huỷ giữa chừng khi readline đang chờ — dùng
     asyncio.wait với task giữ nguyên để không mất dữ liệu partial.
 
-    Trả về: {rc, result, text, err, timed_out, is_error}
-    - result: trường `result` của event cuối (câu trả lời hoàn chỉnh)
-    - text:   tổng text các tin assistant (phòng khi không có event result)
+    Hai giới hạn thời gian:
+    - idle_timeout: stream im lặng quá số giây này -> coi như kẹt, giết
+      (timed_out=True, kind "idle"). Mọi dòng output (kể cả noise không phải
+      JSON) đều reset đồng hồ — claude còn nhả chữ thì không bị cắt.
+    - max_total: trần tuyệt đối mỗi lượt -> kind "total" (phòng loop vô hạn
+      vẫn đều đặn nhả event).
+
+    Trả về: {rc, result, text, err, timed_out, timed_out_kind, is_error,
+             tools, usage, num_turns, cost_usd, elapsed}
+    - result:  trường `result` của event cuối (câu trả lời hoàn chỉnh)
+    - text:    tổng text các tin assistant (phòng khi không có event result)
+    - tools:   tên các tool claude đã dùng (thứ tự xuất hiện, khử trùng)
+    - usage:   trường `usage` của event result (số token)
+    - elapsed: giây wall-clock đo phía bot
     """
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -329,15 +346,25 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
     result: str | None = None
     is_error = False
     text_parts: list[str] = []
+    tools_used: list[str] = []
+    usage: dict | None = None
+    num_turns: int | None = None
+    cost_usd: float | None = None
     timed_out = False
+    timed_out_kind: str | None = None  # "idle" | "total"
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    t0 = loop.time()
+    last_event = t0
     pending: asyncio.Task | None = None
     try:
         while True:
-            remaining = deadline - loop.time()
+            now = loop.time()
+            idle_left = idle_timeout - (now - last_event)
+            remaining = idle_left if max_total is None else min(
+                idle_left, max_total - (now - t0))
             if remaining <= 0:
                 timed_out = True
+                timed_out_kind = "idle" if idle_left <= 0 else "total"
                 break
             if pending is None:
                 pending = asyncio.ensure_future(proc.stdout.readline())
@@ -348,6 +375,7 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
             pending = None
             if not line:
                 break  # EOF: process đã exits
+            last_event = loop.time()  # có dòng output (kể cả noise) -> còn sống
             s = line.decode(errors="replace").strip()
             if not s.startswith("{"):
                 continue  # rác trên stdout (log wrapper...), bỏ qua
@@ -361,10 +389,16 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
                 for cb in (ev.get("message") or {}).get("content") or []:
                     if cb.get("type") == "text" and cb.get("text"):
                         text_parts.append(cb["text"])
+                    elif cb.get("type") == "tool_use" and cb.get("name"):
+                        tools_used.append(cb["name"])
             elif ev.get("type") == "result":
                 r = ev.get("result")
                 result = r if isinstance(r, str) else None
                 is_error = bool(ev.get("is_error"))
+                u = ev.get("usage")
+                usage = u if isinstance(u, dict) else None
+                num_turns = ev.get("num_turns")
+                cost_usd = ev.get("total_cost_usd")
             on_event(ev)
     finally:
         if proc.returncode is None:
@@ -386,8 +420,46 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, timeout: float,
         "text": "\n".join(text_parts),
         "err": err,
         "timed_out": timed_out,
+        "timed_out_kind": timed_out_kind,
         "is_error": is_error,
+        "tools": list(dict.fromkeys(tools_used)),  # khử trùng, giữ thứ tự dùng
+        "usage": usage,
+        "num_turns": num_turns,
+        "cost_usd": cost_usd,
+        "elapsed": round(loop.time() - t0, 1),
     }
+
+
+# ---------- log task ----------
+# Mỗi lượt "làm task" ghi 1 dòng JSONL vào <workspace>/.tg-logs/tasks.jsonl.
+# Lượt chỉ đọc/tìm (READ_ONLY_TOOLS) hoặc trả lời text không dùng tool nào
+# -> hỏi đáp thuần, không ghi. Tool lạ mặc định coi như "làm task" (thừa
+# còn hơn thiếu).
+READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch"}
+
+
+def task_log_path() -> Path:
+    return HOST_WORKSPACE / LOG_SUBDIR / "tasks.jsonl"
+
+
+def _one_line(s: str, limit: int) -> str:
+    s = " ".join((s or "").split())
+    return s[: limit - 1] + "…" if len(s) > limit else s
+
+
+def _should_log_task(res: dict) -> bool:
+    """True nếu lượt này là "làm task": bị timeout/trần tuyệt đối, hoặc có
+    tool thao tác (không nằm trong READ_ONLY_TOOLS)."""
+    if res.get("timed_out") or res.get("rc") in (124, 137):
+        return True
+    return any(t not in READ_ONLY_TOOLS for t in res.get("tools") or [])
+
+
+def append_task_log(entry: dict) -> None:
+    path = task_log_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 # ---------- ảnh ----------
@@ -499,13 +571,17 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
             async def claude_run(f: list[str]) -> dict:
                 return await run_claude_stream(
+                    # timeout trong container = trần tuyệt đối (SIGTERM, quá 10s
+                    # thì SIGKILL); max_total=N+30 của bot là backstop nếu lệnh
+                    # timeout trong container hỏng
                     [*prefix,
-                     "timeout", "-k", "10", str(TIMEOUT),
+                     "timeout", "-k", "10", str(TOTAL_TIMEOUT),
                      "claude", "-p", prompt, *f,
                      "--output-format", "stream-json", "--verbose",
                      "--include-partial-messages",
                      "--dangerously-skip-permissions"],
-                    cwd=cwd, timeout=TIMEOUT + 30, on_event=status.feed,
+                    cwd=cwd, idle_timeout=IDLE_TIMEOUT,
+                    max_total=TOTAL_TIMEOUT + 30, on_event=status.feed,
                 )
 
             typing = asyncio.create_task(keep_typing(context.bot, msg.chat_id, tid))
@@ -530,11 +606,48 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 if rc in (0, 124, 137) or res["timed_out"] or out:
                     mark_started(key, sid)
                 if res["timed_out"] or rc in (124, 137):
-                    reply = f"Hết thời gian chờ ({TIMEOUT}s), đã dừng tác vụ."
+                    # rc 124/137: timeout trong container nổ (= trần tuyệt đối);
+                    # kind "idle": stream im lặng quá lâu (= kẹt)
+                    if res.get("timed_out_kind") == "idle":
+                        reply = (f"Không có tiến trình {IDLE_TIMEOUT}s (có vẻ kẹt), "
+                                 f"đã dừng tác vụ. Thử gửi lại hoặc chia nhỏ yêu cầu.")
+                    else:
+                        reply = (f"Tác vụ chạy quá trần tuyệt đối {TOTAL_TIMEOUT}s, "
+                                 f"đã dừng tác vụ. Task dài thật sự thì tăng "
+                                 f"CLAUDE_TOTAL_TIMEOUT trong .env.")
                 elif rc != 0 and not out:
                     reply = f"Lỗi (exit {rc}):\n{res['err'][-3500:]}"
                 else:
                     reply = out or "(Không có output)"
+
+                # log JSONL nếu là lượt "làm task" (hỏi đáp thuần không ghi);
+                # lỗi ghi log không được làm hỏng phản hồi
+                try:
+                    if _should_log_task(res):
+                        u = res.get("usage") or {}
+                        append_task_log({
+                            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                time.gmtime()),
+                            "chat_id": msg.chat_id,
+                            "topic_id": thread_id,
+                            "session_id": sid,
+                            "task": _one_line(text or f"(kèm ảnh) {img_path}",
+                                              200),
+                            "summary": _one_line(out, 300),
+                            "tokens_in": u.get("input_tokens"),
+                            "tokens_out": u.get("output_tokens"),
+                            "cache_read": u.get("cache_read_input_tokens"),
+                            "cache_write": u.get("cache_creation_input_tokens"),
+                            "cost_usd": res.get("cost_usd"),
+                            "duration_s": res.get("elapsed"),
+                            "turns": res.get("num_turns"),
+                            "tools": res.get("tools") or [],
+                            "rc": res.get("rc"),
+                            "timed_out": bool(res.get("timed_out"))
+                            or res.get("rc") in (124, 137),
+                        })
+                except Exception:
+                    log.warning("không ghi được task log", exc_info=True)
             except asyncio.TimeoutError:
                 mark_started(key, sid)
                 reply = "Hết thời gian chờ."
