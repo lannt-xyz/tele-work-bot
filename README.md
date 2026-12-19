@@ -28,7 +28,23 @@ bot chuyển cho claude CLI chạy trong Docker và trả kết quả về đún
   `<workspace>/.tg-uploads/<thread_id>/`, đường dẫn nhúng vào prompt cho claude đọc.
 - **Chạy song song có kiểm soát**: lock theo Topic (2 tin cùng Topic xếp hàng),
   `Semaphore(2)` giới hạn số claude chạy đồng thời, hiện "typing" khi đang chạy.
-- **Timeout 2 lớp**: `timeout -k 10 N claude ...` + `asyncio.wait_for(N+30)`.
+- **Tin trạng thái "đang làm việc"**: claude chạy ở chế độ
+  `--output-format stream-json --include-partial-messages`; bot gửi 1 tin nhắn
+  edit liên tục (cách nhau `TG_EDIT_INTERVAL` giây) cho thấy: số giây đã chạy,
+  bước hiện tại (gọi model / dùng công cụ nào — 💻 lệnh, 📖 file đang đọc...),
+  và **phần text claude đang viết** (tail, không tràn 4096 ký tự). Xong việc tin
+  trạng thái bị xoá, câu trả lời đầy đủ gửi thành tin riêng (chunk như cũ).
+  Tin trạng thái gửi với `disable_notification` và các lần edit không đẩy
+  notification — **chỉ tin trả lời cuối cùng mới ping bạn**.
+- **Timeout idle-based, 2 lớp**: stream còn nhả output (kể cả noise) thì đồng
+  hồ idle được reset — task dài không bị cắt chừng nào claude còn tiến. Bot
+  giết khi stream **im lặng** `CLAUDE_IDLE_TIMEOUT` giây (mặc định 600 → coi
+  như kẹt) hoặc chạm trần tuyệt đối `CLAUDE_TOTAL_TIMEOUT` giây mỗi lượt (mặc
+  định 3600 — bọc `timeout -k 10 N` trong container + backstop `N+30` trong bot).
+- **Log task**: lượt claude nào có dùng tool thao tác (Edit/Write/Bash/Task...)
+  hoặc bị timeout được ghi 1 dòng JSONL vào `<workspace>/.tg-logs/tasks.jsonl`:
+  yêu cầu (`task`), tóm tắt kết quả (`summary`), token tiêu thụ, thời lượng,
+  công cụ đã dùng. Hỏi đáp thuần (chỉ đọc/tìm kiếm, không timeout) không ghi.
 - **Tự chữa session**: claude lỗi (không phải lỗi docker/timeout) → thử lại một lần
   với flag còn lại (`--session-id` ↔ `--resume`); `/new` giữa lúc đang chạy không
   làm hỏng session của tin khác.
@@ -47,18 +63,18 @@ bot chuyển cho claude CLI chạy trong Docker và trả kết quả về đún
 | `docker` (mặc định của bot.py) | trên host (systemd) | `docker exec` vào container khác (vd `claude-cli-basalt`) | Giữ nguyên triển khai cũ: bot trên host, claude đã có container riêng |
 
 Tài liệu này mô tả chế độ `direct` (Docker). Muốn chạy chế độ `docker` trên host,
-xem mục "Chạy không cần Docker" và plan chi tiết ở [`ke-hoach-claude-telegram.md`](ke-hoach-claude-telegram.md).
+xem mục "Chạy không cần Docker" và plan chi tiết ở [`plans/ke-hoach-claude-telegram.md`](plans/ke-hoach-claude-telegram.md).
 
 ## Cấu trúc repo
 
 | File | Vai trò |
 |---|---|
 | `bot.py` | cầu nối Telegram → claude CLI (một file, không phụ thuộc project khác) |
-| `test_bot.py` | 33 unit test, không cần Docker/PTB thật để chạy |
+| `test_bot.py` | 62 unit test, không cần Docker/PTB thật để chạy |
 | `Dockerfile` | image `node:22-bookworm-slim` + claude CLI + python venv + PTB |
 | `docker-compose.yml` | chạy 1 service, mount workspace + volume `~/.claude` |
 | `.env.example` | mẫu biến môi trường → copy thành `.env` |
-| `ke-hoach-claude-telegram.md` | plan đầy đủ (kiến trúc, các vòng review, checklist nghiệm thu, systemd) |
+| `plans/ke-hoach-claude-telegram.md` | plan đầy đủ (kiến trúc, các vòng review, checklist nghiệm thu, systemd) |
 | `sessions.json` | **runtime** — map Topic → session (đã gitignore) |
 
 ## Chạy nhanh với Docker
@@ -99,15 +115,17 @@ docker compose exec tele-work-bot /opt/venv/bin/python -m unittest test_bot -v  
 | `ANTHROPIC_BASE_URL` | tuỳ cấu hình | — | địa chỉ API claude CLI dùng (trỏ tới basalt) |
 | `ANTHROPIC_AUTH_TOKEN` | tuỳ cấu hình | — | token/API key cho `ANTHROPIC_BASE_URL` |
 | `ANTHROPIC_MODEL` | tuỳ cấu hình | — | model mặc định; có thể ghim thêm `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL` |
-| `CLAUDE_TIMEOUT` | ❌ | `600` | giây, mỗi lượt claude được chạy (bọc `timeout -k 10 N`) |
+| `CLAUDE_IDLE_TIMEOUT` | ❌ | `600` | giây stream được phép im lặng trước khi bị coi là kẹt → giết (key cũ `CLAUDE_TIMEOUT` vẫn được đọc thành giá trị này nếu chưa đặt biến mới) |
+| `CLAUDE_TOTAL_TIMEOUT` | ❌ | `3600` | trần tuyệt đối mỗi lượt claude (bọc `timeout -k 10 N` trong container + backstop `N+30` trong bot) |
 | `MAX_PARALLEL` | ❌ | `2` | số lượt claude chạy đồng thời |
+| `TG_EDIT_INTERVAL` | ❌ | `1.5` | giây giữa 2 lần edit tin trạng thái (tránh rate limit Telegram) |
 | `WORKSPACE_DIR` | ❌ | `./workspace` | (chỉ compose) thư mục **trên host** mount vào `/workspace` |
 
 ## Volume và dữ liệu
 
 | Mount trong container | Nguồn | Ghi chú |
 |---|---|---|
-| `/workspace` | bind mount từ `WORKSPACE_DIR` trên host | code + `.tg-uploads/` (ảnh Telegram). UID user host nên là 1000 để claude (chạy uid 1000) ghi được |
+| `/workspace` | bind mount từ `WORKSPACE_DIR` trên host | code + `.tg-uploads/` (ảnh Telegram) + `.tg-logs/tasks.jsonl` (log task). UID user host nên là 1000 để claude (chạy uid 1000) ghi được |
 | `/home/node` | volume `claude-home` | `~/.claude` (session `--resume`, projects) + `~/.claude.json`. **Mất volume = mất hội thoại**, đừng xoá volume khi không muốn reset |
 | `sessions.json` | nằm trong repo trên host | map Topic → session_id; xoá file hoặc nhắn `/new` trong Topic để reset |
 
@@ -168,7 +186,7 @@ export CLAUDE_EXEC_MODE=docker CLAUDE_CONTAINER=claude-cli-basalt
 ```
 
 Hướng dẫn systemd đầy đủ (env file `chmod 600`, unit file, group docker) nằm ở
-[`ke-hoach-claude-telegram.md`](ke-hoach-claude-telegram.md), Bước 3–5.
+[`plans/ke-hoach-claude-telegram.md`](plans/ke-hoach-claude-telegram.md), Bước 3–5.
 
 ## Troubleshooting
 
@@ -179,7 +197,8 @@ Hướng dẫn systemd đầy đủ (env file `chmod 600`, unit file, group dock
 | `basalt (...) không phản hồi - GPU có thể đang tắt` | bật GPU/mạng basalt; kiểm tra `ANTHROPIC_BASE_URL` reachable từ container: `docker compose exec tele-work-bot bash -c 'exec 3<>/dev/tcp/<host>/<port>'` |
 | `Claude CLI không tìm thấy trong container` | image build lỗi (npm install không chạy) — build lại `docker compose up -d --build` |
 | Bot trả lời lạ/lệch ngữ cảnh trong Topic | session hỏng → nhắn `/new` trong Topic |
-| `Hết thời gian chờ (600s)` | tác vụ dài hơn `CLAUDE_TIMEOUT` → tăng biến này trong `.env` rồi restart |
+| `Không có tiến trình Ns (có vẻ kẹt)` | stream im lặng quá `CLAUDE_IDLE_TIMEOUT` → task treo thật hoặc chờ thứ gì quá lâu; gửi lại/chia nhỏ yêu cầu, nếu thấy khung chờ hợp lý thì tăng biến này trong `.env` rồi restart |
+| `Tác vụ chạy quá trần tuyệt đối Ns` | task dài thật sự vượt `CLAUDE_TOTAL_TIMEOUT` → tăng biến này trong `.env` rồi restart |
 | Tin thứ 2 cùng Topic báo "xếp hàng chờ" | đúng thiết kế: lock theo Topic, tối đa `MAX_PARALLEL` lượt chạy đồng thời |
 | Ảnh không được gửi đi | bot báo `Không lưu được ảnh: ...` khi tải từ Telegram lỗi; kiểm tra volume `/workspace` writable (uid 1000) |
 | Mất hết hội thoại sau khi sửa compose | volume `claude-home` bị xoá (`docker compose down -v`) — đừng dùng `-v` nếu muốn giữ session |
@@ -196,6 +215,6 @@ Hướng dẫn systemd đầy đủ (env file `chmod 600`, unit file, group dock
 
 ## Xem thêm
 
-- Plan chi tiết + các vòng review + checklist nghiệm thu: [`ke-hoach-claude-telegram.md`](ke-hoach-claude-telegram.md)
+- Plan chi tiết + các vòng review + checklist nghiệm thu: [`plans/ke-hoach-claude-telegram.md`](plans/ke-hoach-claude-telegram.md)
 - Claude Code CLI: https://docs.anthropic.com/en/docs/claude-code
 - python-telegram-bot v21+: https://python-telegram-bot.readthedocs.io
