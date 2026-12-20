@@ -768,6 +768,55 @@ class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(res["result"])
         self.assertEqual(res["text"], "")
 
+    async def test_pending_tool_suspends_idle_timeout(self):
+        # kịch bản "task dài": tool_use phát ra rồi stream IM LẶNG trong lúc
+        # lệnh chạy (claude không stream stdout của Bash). Im lặng > idle_timeout
+        # nhưng đang chờ tool_result -> KHÔNG được coi là kẹt, phải chạy tới hết.
+        script = (
+            "import json, time\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','name':'Bash',"
+            "'input':{'command':'sleep 1'}}]}}), flush=True)\n"
+            "time.sleep(1.0)\n"  # im lặng 1s > idle_timeout=0.3
+            "print(json.dumps({'type':'user','message':{'content':"
+            "[{'type':'tool_result','tool_use_id':'t1','content':'ok'}]}}),"
+            " flush=True)\n"
+            "print(json.dumps({'type':'result','result':'done'}), flush=True)\n"
+        )
+        res, _ = await self._run(script, idle_timeout=0.3, max_total=10.0)
+        self.assertFalse(res["timed_out"])
+        self.assertEqual(res["result"], "done")
+
+    async def test_pending_tool_still_hits_total_cap(self):
+        # idle được "ngủ" khi chờ tool, nhưng trần tuyệt đối vẫn phải giết
+        # (phòng lệnh kẹt vĩnh viễn) -> kind="total"
+        script = (
+            "import json, time\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','name':'Bash',"
+            "'input':{'command':'sleep 30'}}]}}), flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        res, _ = await self._run(script, idle_timeout=10, max_total=0.3)
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["timed_out_kind"], "total")
+
+    async def test_idle_still_kills_after_tool_done(self):
+        # tool_result về rồi (pending_tools=0) mà stream im lặng tiếp ->
+        # idle timeout quay lại bình thường, vẫn giết
+        script = (
+            "import json, time\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','name':'Bash','input':{}}]}}), flush=True)\n"
+            "print(json.dumps({'type':'user','message':{'content':"
+            "[{'type':'tool_result','tool_use_id':'t1','content':'ok'}]}}),"
+            " flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        res, _ = await self._run(script, idle_timeout=0.3, max_total=None)
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["timed_out_kind"], "idle")
+
 
 class TaskLogTest(unittest.IsolatedAsyncioTestCase):
     """Log task JSONL: chỉ ghi lượt "làm task", hỏi đáp thuần không ghi."""
@@ -910,6 +959,70 @@ class LiveStatusTest(unittest.IsolatedAsyncioTestCase):
         st.tool = "💻 ls"
         st.feed({"type": "user", "message": {"content": [
             {"type": "tool_result", "content": "ok"}]}})
+        self.assertEqual(st.tool, "")
+
+    def test_tool_use_starts_elapsed_timer(self):
+        # tool_use -> bắt đầu đếm thời lượng lệnh đang chạy (hiện trong _compose)
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash",
+             "input": {"command": "pytest -x"}}]}})
+        self.assertEqual(st._active_tools, 1)
+        self.assertIsNotNone(st._tool_started)
+
+    def test_long_tool_shows_duration_and_spinner(self):
+        # lệnh chạy ~1h: phải hiện "1h 1p" thay vì giây thô, kèm glyph spinner
+        # để tin trạng thái lúc nào cũng thay đổi -> biết là "còn sống"
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash",
+             "input": {"command": "make build"}}]}})
+        st._tool_started = time.monotonic() - 3700
+        text = st._compose()
+        self.assertIn("1h 1p", text)
+        self.assertTrue(any(ch in text for ch in bot._SPINNER))
+
+    def test_tool_result_clears_elapsed_timer(self):
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "x"}}]}})
+        self.assertIsNotNone(st._tool_started)
+        st.feed({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}})
+        self.assertEqual(st._active_tools, 0)
+        self.assertIsNone(st._tool_started)
+
+    def test_parallel_tools_count(self):
+        # 2 tool_use song song -> đếm đúng; result về dần, timer xoá khi hết
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "a"}},
+            {"type": "tool_use", "name": "Read",
+             "input": {"file_path": "/x"}}]}})
+        self.assertEqual(st._active_tools, 2)
+        st.feed({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "1"}]}})
+        self.assertEqual(st._active_tools, 1)
+        self.assertIsNotNone(st._tool_started)  # vẫn còn tool chạy
+        st.feed({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "b", "content": "2"}]}})
+        self.assertEqual(st._active_tools, 0)
+        self.assertIsNone(st._tool_started)
+
+    def test_task_started_sets_phase(self):
+        # claude 2.1+ phát system/task_started khi lệnh thực sự chạy
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.feed({"type": "system", "subtype": "task_started",
+                 "description": "Chạy bộ test tích hợp"})
+        self.assertIn("Chạy bộ test tích hợp", st.phase)
+
+    def test_reset_clears_tool_state(self):
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "x"}}]}})
+        st.reset()  # retry với flag còn lại: phải xoá sạch vết tool cũ
+        self.assertEqual(st._active_tools, 0)
+        self.assertIsNone(st._tool_started)
         self.assertEqual(st.tool, "")
 
     def test_compose_has_elapsed_tool_and_tail(self):

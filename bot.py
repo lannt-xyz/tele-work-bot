@@ -61,6 +61,8 @@ _TOOL_ICON = {
     "Grep": "🔍", "Glob": "🔍", "Task": "🤖", "WebSearch": "🌐",
     "WebFetch": "🌐", "NotebookEdit": "📓",
 }
+# glyph xoay theo tick -> tin trạng thái lúc nào cũng "nhạy", khỏi nhìn như đơ
+_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 log = logging.getLogger("tg-claude")
 locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # 1 lock / topic
@@ -173,6 +175,17 @@ def _flat(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _dur(sec: int) -> str:
+    """Giây -> chuỗi ngắn gọn: 45s, 2p, 1p 5s, 1h 5p."""
+    if sec < 60:
+        return f"{sec}s"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}p {s}s" if s else f"{m}p"
+    h, m = divmod(m, 60)
+    return f"{h}h {m}p" if m else f"{h}h"
+
+
 def _tool_line(name: str, inp) -> str:
     """Một dòng mô tả công cụ claude đang dùng, ví dụ '💻 npm test'."""
     icon = _TOOL_ICON.get(name, "🔧")
@@ -212,14 +225,34 @@ class LiveStatus:
         self.phase = "🚀 Đang khởi động Claude..."
         self.tool = ""
         self.tail = ""  # text của tin trả lời claude đang viết (hiện tại)
+        self._active_tools = 0     # số tool_use chưa có tool_result
+        self._tool_started = None  # monotonic: tool đang chạy bắt đầu lúc nào
 
     # --- cập nhật từ event stream (đồng bộ) ---
+    def _begin_tool(self) -> None:
+        self._active_tools += 1
+        if self._tool_started is None:
+            self._tool_started = time.monotonic()
+
+    def _end_tool(self) -> None:
+        self._active_tools = max(0, self._active_tools - 1)
+        if self._active_tools == 0:
+            self._tool_started = None
+
     def feed(self, ev: dict) -> None:
         t = ev.get("type")
         if t == "system":
-            if ev.get("subtype") == "status" and ev.get("status"):
+            sub = ev.get("subtype")
+            if sub == "status" and ev.get("status"):
                 s = str(ev["status"])
                 self.phase = f"📡 {_STATUS_LABEL.get(s, s)}"
+            elif sub == "task_started":
+                # lệnh Bash thực sự bắt đầu chạy (claude 2.1+ phát event này)
+                desc = str(ev.get("description") or "").strip()
+                if desc:
+                    self.phase = f"⚙️ {_flat(desc, 80)}"
+            elif sub == "task_notification" and ev.get("status") == "completed":
+                self.phase = "🤔 Đang xử lý kết quả..."
         elif t == "stream_event":
             e = ev.get("event") or {}
             et = e.get("type")
@@ -240,22 +273,36 @@ class LiveStatus:
             for cb in (ev.get("message") or {}).get("content") or []:
                 if cb.get("type") == "tool_use":
                     self.tool = _tool_line(cb.get("name", "?"), cb.get("input"))
+                    self._begin_tool()
         elif t == "user":  # tool_result: công cụ đã chạy xong
-            self.tool = ""
-            self.phase = "🤔 Đang xử lý kết quả..."
+            blocks = (ev.get("message") or {}).get("content") or []
+            n = sum(1 for cb in blocks
+                    if isinstance(cb, dict) and cb.get("type") == "tool_result")
+            if n:
+                for _ in range(n):
+                    self._end_tool()
+                self.tool = ""
+                self.phase = "🤔 Đang xử lý kết quả..."
 
     def reset(self) -> None:
         """Xoá vết của lần chạy trước (dùng khi retry với flag còn lại)."""
         self.phase = "🔁 Thử lại..."
         self.tool = ""
         self.tail = ""
+        self._active_tools = 0
+        self._tool_started = None
 
     # --- gửi / edit tin nhắn ---
     def _compose(self) -> str:
-        elapsed = int(time.monotonic() - self._t0)
-        lines = [f"⏳ Đang làm việc · {elapsed}s", self.phase]
+        now = time.monotonic()
+        lines = [f"⏳ Đang làm việc · {_dur(int(now - self._t0))}", self.phase]
         if self.tool:
-            lines.append(self.tool)
+            line = self.tool
+            if self._tool_started is not None:
+                # lệnh đang chạy: thêm spinner + thời lượng để biết "còn sống"
+                spin = _SPINNER[int(now * 4) % len(_SPINNER)]
+                line += f" · {spin} {_dur(int(now - self._tool_started))}"
+            lines.append(line)
         if self.tail:
             lines.append("┄" * 12)
             lines.append(self.tail[-TAIL_LIMIT:])
@@ -355,16 +402,29 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float
     loop = asyncio.get_running_loop()
     t0 = loop.time()
     last_event = t0
+    pending_tools = 0  # số tool_use chưa có tool_result (lệnh đang chạy)
     pending: asyncio.Task | None = None
     try:
         while True:
             now = loop.time()
-            idle_left = idle_timeout - (now - last_event)
-            remaining = idle_left if max_total is None else min(
-                idle_left, max_total - (now - t0))
+            elapsed_total = now - t0
+            idle_elapsed = now - last_event
+            # Đang chờ tool_result (lệnh Bash/Task... đang chạy): stream im lặng
+            # là BÌNH THƯỜNG, không được áp idle timeout — chỉ còn trần tuyệt đối
+            # ràng buộc. Không thì lệnh dài (> IDLE_TIMEOUT) bị giết nhầm.
+            if pending_tools > 0 and max_total is not None:
+                remaining = max_total - elapsed_total
+            elif max_total is None:
+                remaining = idle_timeout - idle_elapsed
+            else:
+                remaining = min(idle_timeout - idle_elapsed,
+                                max_total - elapsed_total)
             if remaining <= 0:
                 timed_out = True
-                timed_out_kind = "idle" if idle_left <= 0 else "total"
+                timed_out_kind = ("total"
+                                  if max_total is not None
+                                  and elapsed_total >= max_total
+                                  else "idle")
                 break
             if pending is None:
                 pending = asyncio.ensure_future(proc.stdout.readline())
@@ -391,6 +451,13 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float
                         text_parts.append(cb["text"])
                     elif cb.get("type") == "tool_use" and cb.get("name"):
                         tools_used.append(cb["name"])
+                        pending_tools += 1
+            elif ev.get("type") == "user":  # tool_result -> decrements pending
+                blocks = (ev.get("message") or {}).get("content") or []
+                n = sum(1 for cb in blocks
+                        if isinstance(cb, dict)
+                        and cb.get("type") == "tool_result")
+                pending_tools = max(0, pending_tools - n)
             elif ev.get("type") == "result":
                 r = ev.get("result")
                 result = r if isinstance(r, str) else None
