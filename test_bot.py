@@ -777,13 +777,34 @@ class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
             "print(json.dumps({'type':'assistant','message':{'content':"
             "[{'type':'tool_use','name':'Bash',"
             "'input':{'command':'sleep 1'}}]}}), flush=True)\n"
-            "time.sleep(1.0)\n"  # im lặng 1s > idle_timeout=0.3
+            "time.sleep(2.0)\n"  # im lặng 2s > idle_timeout=1.0
             "print(json.dumps({'type':'user','message':{'content':"
             "[{'type':'tool_result','tool_use_id':'t1','content':'ok'}]}}),"
             " flush=True)\n"
             "print(json.dumps({'type':'result','result':'done'}), flush=True)\n"
         )
-        res, _ = await self._run(script, idle_timeout=0.3, max_total=10.0)
+        # idle_timeout=1.0 (không dùng 0.3): margin rộng cho subprocess python3
+        # khởi động dưới runner chậm — tránh flaky vì lý do ngoài logic test
+        res, _ = await self._run(script, idle_timeout=1.0, max_total=10.0)
+        self.assertFalse(res["timed_out"])
+        self.assertEqual(res["result"], "done")
+
+    async def test_pending_tool_no_total_cap_not_killed(self):
+        # max_total=None (không có trần tuyệt đối) + lệnh đang chạy: đồng hồ
+        # idle cũng phải tạm dừng — bug cũ chỉ suspend khi max_total khác None,
+        # nên None vẫn bị kill "idle" dù đang chờ tool_result
+        script = (
+            "import json, time\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','name':'Bash',"
+            "'input':{'command':'sleep 1'}}]}}), flush=True)\n"
+            "time.sleep(2.0)\n"  # im lặng 2s > idle_timeout=1.0
+            "print(json.dumps({'type':'user','message':{'content':"
+            "[{'type':'tool_result','tool_use_id':'t1','content':'ok'}]}}),"
+            " flush=True)\n"
+            "print(json.dumps({'type':'result','result':'done'}), flush=True)\n"
+        )
+        res, _ = await self._run(script, idle_timeout=1.0, max_total=None)
         self.assertFalse(res["timed_out"])
         self.assertEqual(res["result"], "done")
 
@@ -979,8 +1000,34 @@ class LiveStatusTest(unittest.IsolatedAsyncioTestCase):
              "input": {"command": "make build"}}]}})
         st._tool_started = time.monotonic() - 3700
         text = st._compose()
-        self.assertIn("1h 1p", text)
-        self.assertTrue(any(ch in text for ch in bot._SPINNER))
+        # spinner + thời lượng phải nằm trên DÒNG TOOL (không phải ở đâu đó
+        # trong tin) — regression xoá spinner khỏi dòng tool vẫn còn bắt được
+        tool_line = next(ln for ln in text.split("\n") if "make build" in ln)
+        self.assertIn("1h 1p", tool_line)
+        self.assertTrue(any(ch in tool_line for ch in bot._SPINNER))
+
+    def test_spinner_advances_per_edit_window(self):
+        # spinner đổi glyph theo cửa sổ EDIT_INTERVAL: trong cùng cửa sổ phải
+        # ổn định (không nhấp nháy), khác cửa sổ phải là glyph kế tiếp
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash",
+             "input": {"command": "make build"}}]}})
+
+        def spin_of(text):
+            return next((ch for ch in text if ch in bot._SPINNER), "")
+
+        t1 = 5000.0
+        st._t0 = t1
+        st._tool_started = t1 - 100
+        with mock.patch.object(bot.time, "monotonic", return_value=t1):
+            a1 = st._compose()
+            a2 = st._compose()
+        with mock.patch.object(bot.time, "monotonic",
+                               return_value=t1 + bot.EDIT_INTERVAL):
+            b = st._compose()
+        self.assertEqual(a1, a2)  # cùng cửa sổ -> văn bản đứng yên
+        self.assertNotEqual(spin_of(a1), spin_of(b))  # qua cửa sổ -> glyph mới
 
     def test_tool_result_clears_elapsed_timer(self):
         st = bot.LiveStatus(FakeBot(), -1, None, None)
@@ -1008,6 +1055,40 @@ class LiveStatusTest(unittest.IsolatedAsyncioTestCase):
             {"type": "tool_result", "tool_use_id": "b", "content": "2"}]}})
         self.assertEqual(st._active_tools, 0)
         self.assertIsNone(st._tool_started)
+
+    def test_parallel_tool_keeps_line_while_one_runs(self):
+        # 2 tool song song: result đầu về, tool thứ hai vẫn chạy -> dòng tool +
+        # spinner KHÔNG được biến mất khỏi tin trạng thái, và phải hiện số lệnh
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Read",
+             "input": {"file_path": "/x"}},
+            {"type": "tool_use", "name": "Bash",
+             "input": {"command": "make build"}}]}})
+        both = st._compose()
+        self.assertIn("2 lệnh", both)  # đang có 2 tool chạy song song
+        st.feed({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": "1"}]}})
+        self.assertEqual(st._active_tools, 1)
+        one = st._compose()
+        self.assertTrue(st.tool)  # dòng tool được giữ
+        self.assertIn("make build", one)
+        self.assertNotIn("lệnh)", one)  # còn 1 tool -> không hiện số
+        self.assertTrue(any(ch in one for ch in bot._SPINNER))
+
+    def test_user_event_without_tool_result_clears_stale_tool(self):
+        # user event không kèm tool_result (tin chèn thêm...):
+        # - không có tool đang chạy -> xoá dòng tool cũ (stale)
+        # - có tool đang chạy -> giữ nguyên dòng tool + spinner
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        st.tool = "💻 ls"
+        st.feed({"type": "user", "message": {"content": "tin nhắn chèn thêm"}})
+        self.assertEqual(st.tool, "")
+        st.feed({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "x"}}]}})
+        st.feed({"type": "user", "message": {"content": "ghi chú"}})
+        self.assertEqual(st._active_tools, 1)
+        self.assertIn("x", st.tool)
 
     def test_task_started_sets_phase(self):
         # claude 2.1+ phát system/task_started khi lệnh thực sự chạy
