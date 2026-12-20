@@ -46,8 +46,10 @@ bot chuyển cho claude CLI chạy trong Docker và trả kết quả về đún
   khi có tool đang chờ nên không bắt được ca này). Tin trạng thái hiện
   **"📴 Stream im lặng Xm"** khi ≥60s không có event — thấy sớm thay vì đoán.
 - **`/stop`**: dừng chủ động tác vụ đang chạy của Topic, không cần chờ
-  timeout. Bot giết sạch cả process con lẫn claude trong container (theo
-  session-id), không để tiến trình mồ côi.
+  timeout. Bot giết sạch **cây process** của claude trong container (quét
+  `/proc`: root theo session-id, con theo ppid — kể cả lệnh con không có
+  session-id trong cmdline và process đã mồ côi), không để tiến trình mồ côi
+  giữ workspace.
 - **Log task thành ledger**: mỗi lượt chạy ghi vào
   `<workspace>/.tg-logs/tasks.jsonl` cặp `event: started` → `event: finished`
   (kể cả lượt bị kill, không còn dòng `started` mồ côi). Lượt có tool thao tác
@@ -126,6 +128,7 @@ docker compose exec tele-work-bot /opt/venv/bin/python -m unittest test_bot -v  
 | `ANTHROPIC_MODEL` | tuỳ cấu hình | — | model mặc định; có thể ghim thêm `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL` |
 | `CLAUDE_IDLE_TIMEOUT` | ❌ | `600` | giây stream được phép im lặng trước khi bị coi là kẹt → giết (key cũ `CLAUDE_TIMEOUT` vẫn được đọc thành giá trị này nếu chưa đặt biến mới) |
 | `CLAUDE_TOTAL_TIMEOUT` | ❌ | `3600` | trần tuyệt đối mỗi lượt claude (bọc `timeout -k 10 N` trong container + backstop `N+30` trong bot) |
+| `CLAUDE_STUCK_TOOL_TIMEOUT` | ❌ | `300` | giây tool tức thời (Read/Grep/Glob/LS) được phép chờ tool_result trước khi bị coi là kẹt → giết lượt chạy (idle timeout bị tạm dừng khi có tool đang chờ nên không bắt được ca này) |
 | `MAX_PARALLEL` | ❌ | `2` | số lượt claude chạy đồng thời |
 | `TG_EDIT_INTERVAL` | ❌ | `1.5` | giây giữa 2 lần edit tin trạng thái (tránh rate limit Telegram) |
 | `WORKSPACE_DIR` | ❌ | `./workspace` | (chỉ compose) thư mục **trên host** mount vào `/workspace` |

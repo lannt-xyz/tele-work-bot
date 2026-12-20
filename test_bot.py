@@ -37,6 +37,7 @@ os.environ["BASALT_ADDR"] = ""
 os.environ["CLAUDE_TIMEOUT"] = "600"  # key cũ — bot vẫn đọc (fallback thành idle)
 os.environ["CLAUDE_IDLE_TIMEOUT"] = ""
 os.environ["CLAUDE_TOTAL_TIMEOUT"] = "3600"
+os.environ["CLAUDE_STUCK_TOOL_TIMEOUT"] = "300"
 os.environ["MAX_PARALLEL"] = "2"
 
 # ---------- stub package `telegram` nếu chưa cài thư viện thật ----------
@@ -390,6 +391,26 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(runner.claude_calls), 2)
         self.assertIn("err-1", msg.replies[0])
         self.assertFalse(bot.get_session(self.key_of(msg))["started"])
+
+    async def test_retry_cancelled_adopts_cancel_reply(self):
+        # lần 1 lỗi claude (rc=1, không output) -> retry; lần 2 bị /stop giữa
+        # chừng (cancelled: rc âm, không output) -> PHẢI nhận kết quả retry:
+        # reply là thông báo dừng, không phải "Lỗi (exit 1)" của lần 1.
+        msg = FakeMessage(text="do it")
+
+        class Runner(ClaudeRunner):
+            async def stream(self, *a, **kw):
+                res = await super().stream(*a, **kw)
+                if len(self.claude_calls) == 2:
+                    res = dict(res, rc=-15, result=None, text="",
+                               timed_out=True, timed_out_kind="cancel",
+                               cancelled=True)
+                return res
+
+        runner = Runner([(1, "", "session already exists")])
+        await self.run_handle(FakeUpdate(msg), runner)
+        self.assertEqual(len(runner.claude_calls), 2)
+        self.assertEqual(msg.replies, ["Đã dừng tác vụ theo lệnh /stop."])
 
     async def test_no_retry_on_docker_level_error(self):
         msg = FakeMessage(text="do it")
@@ -886,7 +907,7 @@ class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["timed_out_kind"], "total")
 
     async def test_idle_still_kills_after_tool_done(self):
-        # tool_result về rồi (pending_tools=0) mà stream im lặng tiếp ->
+        # tool_result về rồi (pending_meta=0) mà stream im lặng tiếp ->
         # idle timeout quay lại bình thường, vẫn giết
         script = (
             "import json, time\n"
@@ -947,9 +968,152 @@ class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["stuck_tool"], "Read")
         self.assertLess(time.monotonic() - t0, 10)
 
+    async def test_stuck_clock_anchors_at_line_read_time(self):
+        # đồng hồ stuck phải tính từ lúc ĐỌC được tool_use, không phải từ đầu
+        # vòng lặp trước đó. Kịch bản: stream im lặng 1.0s (claude đang nghĩ —
+        # không phải kẹt), rồi tool_use Read xuất hiện. Code cũ lấy `now` đầu
+        # vòng (trước quãng im lặng) làm mốc -> ngay khi xử lý dòng tool_use,
+        # now - started = 1.0 >= 0.5 -> stuck oan. Code mới: stuck đúng hạn
+        # sau 0.5s kể từ lúc đọc được dòng (~1.5s tổng).
+        script = (
+            "import json, time\n"
+            "time.sleep(1.0)\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','id':'t1','name':'Read','input':{}}]}}),"
+            "flush=True)\n"
+            "time.sleep(30)\n"
+        )
+
+        async def fake_sleep(_s, *a, **kw):  # bỏ grace 2s của _force_kill
+            return None
+
+        with mock.patch.object(bot, "STUCK_TOOL_TIMEOUT", 0.5), \
+                mock.patch.object(bot.asyncio, "sleep", fake_sleep):
+            t0 = time.monotonic()
+            res, _ = await self._run(script, idle_timeout=30, max_total=60)
+            elapsed = time.monotonic() - t0
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["timed_out_kind"], "stuck")
+        # stuck phải xảy ra sau >= 1.0s im lặng + 0.5s cửa sổ stuck
+        self.assertGreaterEqual(elapsed, 1.4)
+        self.assertLess(elapsed, 5)  # không chờ hết 30s sleep
+
+    async def test_eof_hang_killed_after_grace(self):
+        # claude in result xong đóng stdout nhưng process vẫn sống (kẹt bước
+        # dọn dẹp): không được chờ proc.wait() vĩnh viễn — hết EOF_GRACE thì
+        # kill, kết quả đã về vẫn trả đúng.
+        # os.close(1) thay vì sys.stdout.close(): stream chuẩn không chắc sở
+        # hữu fd 1 (close() của nó không chắc giải phóng fd), mà EOF đòi hỏi
+        # đầu ghi pipe phải đóng thật — close thô đảm bảo parent nhận EOF khi
+        # process con vẫn sống.
+        script = (
+            "import json, os, time\n"
+            "print(json.dumps({'type':'result','result':'ok'}), flush=True)\n"
+            "os.close(1)\n"
+            "time.sleep(30)\n"
+        )
+
+        async def fake_sleep(_s, *a, **kw):  # bỏ grace 2s của _force_kill
+            return None
+
+        with mock.patch.object(bot, "EOF_GRACE", 0.2), \
+                mock.patch.object(bot.asyncio, "sleep", fake_sleep):
+            t0 = time.monotonic()
+            res, _ = await self._run(script, idle_timeout=10, max_total=60)
+            elapsed = time.monotonic() - t0
+        self.assertFalse(res["timed_out"])  # kết quả đã về — không phải timeout
+        self.assertEqual(res["result"], "ok")
+        self.assertIn(res["rc"], (-15, -9, 143, 137))  # bị kill sau grace
+        self.assertLess(elapsed, 10)  # không chờ hết 30s sleep
+
+
+class DockerKillTreeTest(unittest.IsolatedAsyncioTestCase):
+    """Script giết cây process trong container (_docker_kill_script): quét
+    /proc tìm root theo cmdline, BFS theo ppid, TERM -> grace -> KILL toàn bộ
+    từ danh sách pid đã thu thập (process con mồ côi vẫn bị giết)."""
+
+    SID = "TREETEST7f3a9c2e"
+
+    def test_script_embeds_split_pattern_and_kill_phases(self):
+        p = f"--session-id {self.SID}"
+        script = bot._docker_kill_script([p])
+        self.assertIsNotNone(script)
+        # pattern LIÊN TỤC không được xuất hiện trong text script — nếu không,
+        # root scan sẽ khớp chính cmdline của `sh -c <script>` và tự giết mình
+        self.assertNotIn(p, script)
+        # nhưng phải có dạng tách đôi nháy để sh ghép lại thành pattern đủ
+        mid = len(p) // 2
+        self.assertIn(f'"{p[:mid]}""{p[mid:]}"', script)
+        # đủ pha: quét /proc, TERM, grace, KILL
+        for frag in ("/proc/", "kill -TERM", "sleep 2", "kill -KILL"):
+            self.assertIn(frag, script)
+
+    def test_script_skips_unsafe_or_empty_patterns(self):
+        self.assertIsNone(bot._docker_kill_script([]))
+        # ký tự shell nguy hiểm -> bỏ qua hẳn (không nhúng vào script)
+        self.assertIsNone(bot._docker_kill_script(['--session-id a"; rm -rf /']))
+        self.assertIsNone(bot._docker_kill_script(["bad$pat"]))
+        # pattern an toàn vẫn được giữ khi lẫn pattern không an toàn
+        s = bot._docker_kill_script(["bad$pat", "--session-id abc123"])
+        self.assertIsNotNone(s)
+        self.assertIn("abc123", s)
+
+    async def test_kills_tree_including_patternless_children(self):
+        # cây giả giống claude thật: wrapper (cmdline chứa pattern sau exec -a)
+        # + 2 sleep con KHÔNG chứa pattern trong cmdline — chính loại process
+        # mà pkill -f bỏ sót. Chạy script thật qua sh trên máy này (cùng cơ
+        # chế /proc như trong container).
+        sid = self.SID
+        wrapper = await asyncio.create_subprocess_exec(
+            "bash", "-c",
+            f'exec -a "claude --session-id {sid}" bash -c '
+            f'"sleep 41 & sleep 42 & wait"',
+            start_new_session=True,
+        )
+        try:
+            await asyncio.sleep(0.6)
+            #.pid sleep con theo ppid của wrapper (không phụ thuộc pattern)
+            kids = []
+            for d in Path("/proc").glob("[0-9]*"):
+                try:
+                    st = (d / "stat").read_bytes().decode(errors="replace")
+                    cl = (d / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                st = st[st.rfind(")") + 2:]
+                if st.split()[1] == str(wrapper.pid) and cl.startswith(b"sleep"):
+                    kids.append(int(d.name))
+            self.assertEqual(len(kids), 2)
+
+            script = bot._docker_kill_script([f"--session-id {sid}"])
+            await bot.run("sh", "-c", script, timeout=30)
+
+            # wrapper phải chết theo signal
+            wrc = await asyncio.wait_for(wrapper.wait(), 5)
+            self.assertIn(wrc, (-15, -9, 143, 137))
+            # sleeps phải biến mất (zombie có cmdline rỗng = đã chết)
+            for _ in range(20):  # tối đa ~2s
+                alive = []
+                for kid in kids:
+                    try:
+                        if Path(f"/proc/{kid}/cmdline").read_bytes():
+                            alive.append(kid)
+                    except OSError:
+                        pass
+                if not alive:
+                    break
+                await asyncio.sleep(0.1)
+            else:
+                self.fail(f"sleep mồ côi còn sống sau kill: {alive}")
+        finally:
+            if wrapper.returncode is None:
+                wrapper.kill()
+                await wrapper.wait()
+
 
 class TaskLogTest(unittest.IsolatedAsyncioTestCase):
-    """Log task JSONL: chỉ ghi lượt "làm task", hỏi đáp thuần không ghi."""
+    """Log task JSONL: lượt "làm task" ghi finished đầy đủ, hỏi đáp thuần ghi
+    finished tối thiểu; exception giữa chừng vẫn phải có cặp started/finished."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="tg-claude-tasklog-"))
@@ -1054,6 +1218,31 @@ class TaskLogTest(unittest.IsolatedAsyncioTestCase):
                                side_effect=OSError("đầy đĩa")):
             await self.run_one(runner, msg)
         self.assertEqual(msg.replies, ["ok"])  # vẫn trả lời bình thường
+
+    async def test_stream_error_still_logs_finished(self):
+        # exception giữa chừng (stream nổ) -> bắt buộc vẫn có finished để cặp
+        # started/finished không lệch — hết bệnh "started mồ côi" 19/12
+        class BoomRunner(ClaudeRunner):
+            async def stream(self, *a, **kw):
+                raise OSError("đĩa đầy")
+
+        msg = FakeMessage(text="làm gì đó", chat_id=-15)
+        await self.run_one(BoomRunner(), msg)
+        es = self.entries()
+        self.assertEqual([e.get("event") for e in es], ["started", "finished"])
+        self.assertEqual(es[-1]["task"], "làm gì đó")
+        self.assertEqual(msg.replies, ["Lỗi thực thi: đĩa đầy"])
+
+    async def test_timeout_error_still_logs_finished(self):
+        class BoomRunner(ClaudeRunner):
+            async def stream(self, *a, **kw):
+                raise asyncio.TimeoutError()
+
+        msg = FakeMessage(text="lệnh kẹt", chat_id=-16)
+        await self.run_one(BoomRunner(), msg)
+        es = self.entries()
+        self.assertEqual([e.get("event") for e in es], ["started", "finished"])
+        self.assertEqual(msg.replies, ["Hết thời gian chờ."])
 
 
 class LiveStatusTest(unittest.IsolatedAsyncioTestCase):

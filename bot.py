@@ -44,6 +44,10 @@ TOTAL_TIMEOUT = int(os.environ.get("CLAUDE_TOTAL_TIMEOUT", "3600"))
 _stuck_env = os.environ.get("CLAUDE_STUCK_TOOL_TIMEOUT", "").strip()
 STUCK_TOOL_TIMEOUT = int(_stuck_env) if _stuck_env else 300
 INSTANT_TOOLS = {"Read", "Grep", "Glob", "LS"}
+# stream EOF (claude đóng stdout) nhưng process chưa chết: chờ tối đa bao nhiêu
+# giây rồi mới kill — phòng claude kẹt bước dọn dẹp sau khi trả kết quả thì
+# proc.wait() treo vĩnh viễn dù kết quả đã nằm trong tay.
+EOF_GRACE = 5.0
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "2"))
 EXEC_MODE = os.environ.get("CLAUDE_EXEC_MODE", "docker").strip().lower()
 if EXEC_MODE not in ("docker", "direct"):
@@ -396,16 +400,94 @@ class LiveStatus:
 
 
 # ---------- chạy claude dạng stream ----------
+def _docker_kill_script(pats: list[str]) -> str | None:
+    """Script POSIX sh chạy trong container để giết CÂY process theo pattern.
+
+    pkill -f chỉ khớp process có pattern trong cmdline — con của claude
+    (bash -c, npm, node...) không chứa session-id nên sống sót, mồ côi vào
+    init và giữ workspace. Container không có pgrep/ps nên script quét thẳng
+    /proc: (1) tìm root theo cmdline chứa pattern; (2) BFS tìm con qua ppid
+    trong /proc/PID/stat; (3) TERM toàn bộ -> chờ 2s -> KILL toàn bộ từ danh
+    sách pid đã thu thập (process con đã reparent sang init vẫn bị giết).
+
+    Pattern được chèn kiểu tách đôi nháy ("--sess""ion-id <SID>") để chính
+    cmdline của `sh -c <script>` không chứa pattern liên tục — nếu không script
+    sẽ tự khớp root scan và tự giết mình giữa chừng.
+    """
+    terms = []
+    for p in pats:
+        if not p or any(ch in p for ch in "\"\\$`"):
+            continue  # không an toàn để nhúng vào sh — bỏ qua pattern này
+        _flag, _, sid = p.partition(" ")
+        if not sid.strip():
+            continue
+        mid = len(p) // 2
+        terms.append(f'"{p[:mid]}""{p[mid:]}"')
+    if not terms:
+        return None
+    return (
+        'ALL=""; SEEN=""\n'
+        "for PAT in " + " ".join(terms) + "; do\n"
+        '  for d in /proc/[0-9]*; do\n'
+        '    c=${d#/proc/}\n'
+        '    [ "$c" = "1" ] && continue\n'
+        '    cmd=$(tr \'\\0\' \' \' < "$d/cmdline" 2>/dev/null) || continue\n'
+        '    case "$cmd" in *"$PAT"*) ALL="$ALL $c"; SEEN="$SEEN $c" ;; esac\n'
+        '  done\n'
+        'done\n'
+        'QUEUE="$ALL"; i=0\n'
+        'while [ -n "$QUEUE" ] && [ "$i" -lt 16 ]; do\n'
+        '  i=$((i+1))\n'
+        '  KIDS=""\n'
+        '  for d in /proc/[0-9]*; do\n'
+        '    c=${d#/proc/}\n'
+        '    r=$(cat "$d/stat" 2>/dev/null) || continue\n'
+        '    r=${r##*)}\n'
+        '    set -- $r\n'
+        '    for p in $QUEUE; do\n'
+        '      if [ "$2" = "$p" ]; then\n'
+        '        case " $SEEN " in\n'
+        '          *" $c "*) :\n'
+        '            ;;\n'
+        '          *) SEEN="$SEEN $c"; ALL="$ALL $c"; KIDS="$KIDS $c" ;;\n'
+        '        esac\n'
+        '      fi\n'
+        '    done\n'
+        '  done\n'
+        '  QUEUE="$KIDS"\n'
+        'done\n'
+        'for p in $ALL; do kill -TERM "$p" 2>/dev/null; done\n'
+        'sleep 2\n'
+        'for p in $ALL; do kill -KILL "$p" 2>/dev/null; done\n'
+    )
+
+
+async def _docker_kill_tree(script: str) -> None:
+    """Chạy script giết cây process trong container (best-effort: killpg phía
+    host + `timeout -k` trong container vẫn là lớp bảo hiểm khi lỗi)."""
+    try:
+        await run("docker", "exec", CONTAINER, "sh", "-c", script, timeout=30)
+    except Exception:
+        log.warning("kill cây process trong container lỗi", exc_info=True)
+
+
 async def _force_kill(proc: asyncio.subprocess.Process,
                       inner_pats: list[str]) -> None:
     """Dừng một lượt chạy: SIGTERM -> grace -> SIGKILL cho process group trong
-    namespace này; docker mode còn pkill claude bên trong container theo
-    pattern session-id.
+    namespace này; docker mode còn giết CÂY process claude bên trong container.
 
     `proc.kill()` cũ chỉ giết đúng wrapper (`docker exec` client) rồi để claude
     trong container mồ côi giữ workspace. start_new_session=True lúc spawn cho
-    phép killpg sạch; docker mode phải pkill riêng vì killpg không với tới
-    process bên trong container.
+    phép killpg sạch; docker mode phải giết riêng bên trong container vì killpg
+    không với tới process bên kia.
+
+    Bên trong container, pkill -f theo session-id là không đủ: con của claude
+    (bash -c, npm, node...) không có session-id trong cmdline nên sống sót.
+    Thay vào đó chạy script POSIX sh (_docker_kill_script) quét /proc: tìm root
+    theo cmdline, BFS theo ppid, TERM toàn bộ cây rồi mới KILL từ danh sách pid
+    đã thu thập — process con đã mồ côi (reparent sang init) cũng bị giết.
+    Script chạy song song với grace 2s phía host nên không kéo dài tổng thời
+    gian dừng.
     """
     def _pg(sig: int) -> None:
         try:
@@ -414,22 +496,15 @@ async def _force_kill(proc: asyncio.subprocess.Process,
             pass
 
     _pg(signal.SIGTERM)
+    tree_task = None
     if EXEC_MODE == "docker":
-        for pat in inner_pats:
-            try:
-                await run("docker", "exec", CONTAINER, "pkill", "-TERM",
-                          "-f", pat, timeout=10)
-            except Exception:
-                pass
+        script = _docker_kill_script(inner_pats)
+        if script:
+            tree_task = asyncio.ensure_future(_docker_kill_tree(script))
     await asyncio.sleep(2)  # grace: để nó chết đàng hoàng trước khi SIGKILL
     _pg(signal.SIGKILL)
-    if EXEC_MODE == "docker":
-        for pat in inner_pats:
-            try:
-                await run("docker", "exec", CONTAINER, "pkill", "-KILL",
-                          "-f", pat, timeout=10)
-            except Exception:
-                pass
+    if tree_task is not None:
+        await tree_task
 
 
 async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float,
@@ -445,7 +520,7 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float
     - idle_timeout: stream im lặng quá số giây này -> coi như kẹt, giết
       (timed_out=True, kind "idle"). Mọi dòng output (kể cả noise không phải
       JSON) đều reset đồng hồ — claude còn nhả chữ thì không bị cắt.
-      Ngoại lệ: khi pending_tools > 0 (tool_use đang chờ tool_result — lệnh
+      Ngoại lệ: khi pending_meta > 0 (tool_use đang chờ tool_result — lệnh
       Bash dài đang chạy) đồng hồ idle TẠM DỪNG, vì stream-json không output
       stdout của lệnh đang chạy nên im lặng lúc đó là bình thường; giết theo
       idle sẽ chết oan lệnh dài. Cái giá: claude kẹt giữa chừng một tool thì
@@ -457,11 +532,11 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float
       nhiệm của caller).
     - stuck: tool tức thời (INSTANT_TOOLS: Read/Grep/Glob/LS) kẹt quá
       STUCK_TOOL_TIMEOUT giây -> kind "stuck", giết + báo tool bị kẹt. Đây là
-      lỗ hổng của "idle tạm dừng khi pending_tools>0": Read/Grep không bao giờ
+      lỗ hổng của "idle tạm dừng khi pending_meta>0": Read/Grep không bao giờ
       chạy lâu, stream kẹt quanh chúng = kẹt thật, khác Bash/Task (long-running)
       phải chờ.
     - cancel: Event từ `/stop`. Set -> kind "cancel", dừng sạch (kill group +
-      docker pkill) và trả về ngay, không chờ idle/total.
+      kill cây process trong container) và trả về ngay, không chờ idle/total.
 
     Trả về: {rc, result, text, err, timed_out, timed_out_kind, cancelled,
              stuck_tool, is_error, tools, usage, num_turns, cost_usd, elapsed}
@@ -599,7 +674,11 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float
                         if cb.get("name"):
                             tools_used.append(cb["name"])
                         _tid = cb.get("id") or f"anon-{len(pending_meta)}"
-                        pending_meta[_tid] = (cb.get("name") or "?", now)
+                        # mốc = lúc ĐỌC được dòng này (last_event), không phải
+                        # `now` đầu vòng: sau một quãng im lặng dài, `now` cũ
+                        # khiến tool tức thời bị tính là kẹt ngay khi vừa xuất
+                        # hiện (stuck oan).
+                        pending_meta[_tid] = (cb.get("name") or "?", last_event)
             elif ev.get("type") == "user":  # tool_result -> xoá pending tương ứng
                 blocks = (ev.get("message") or {}).get("content") or []
                 for cb in blocks:
@@ -635,7 +714,19 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float
             # client, để lại claude mồ côi giữ workspace). Stream EOF thì claude
             # tự xong, không kill.
             await _force_kill(proc, inner_pats)
-        rc = await proc.wait()
+            rc = await proc.wait()
+        elif normal_exit and proc.returncode is None:
+            # stream EOF nhưng process chưa chết: claude đóng stdout xong kẹt
+            # bước dọn (hoặc process con giữ nó sống) — chờ tối đa EOF_GRACE
+            # rồi kill, không để proc.wait() treo vĩnh viễn sau khi đã có
+            # kết quả trong tay.
+            try:
+                rc = await asyncio.wait_for(proc.wait(), timeout=EOF_GRACE)
+            except asyncio.TimeoutError:
+                await _force_kill(proc, inner_pats)
+                rc = await proc.wait()
+        else:
+            rc = await proc.wait()
         if pending is not None:
             pending.cancel()
             try:
@@ -662,10 +753,12 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float
 
 
 # ---------- log task ----------
-# Mỗi lượt "làm task" ghi 1 dòng JSONL vào <workspace>/.tg-logs/tasks.jsonl.
-# Lượt chỉ đọc/tìm (READ_ONLY_TOOLS) hoặc trả lời text không dùng tool nào
-# -> hỏi đáp thuần, không ghi. Tool lạ mặc định coi như "làm task" (thừa
-# còn hơn thiếu).
+# Mỗi lượt chạy ghi 1 dòng JSONL vào <workspace>/.tg-logs/tasks.jsonl.
+# Lượt "làm task" (có tool thao tác, hoặc bị timeout/trần) ghi finished ĐẦY ĐỦ:
+# summary, token, cost, tools. Lượt chỉ đọc/tìm (READ_ONLY_TOOLS) hoặc trả lời
+# text không dùng tool nào — hỏi đáp thuần — vẫn ghi finished TỐI THIỂU
+# (rc/tools/duration) để cặp started/finished không bao giờ lệch; chỉ thiếu
+# summary/token. Tool lạ mặc định coi như "làm task" (thừa còn hơn thiếu).
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob", "LS", "WebSearch", "WebFetch"}
 
 
@@ -691,6 +784,24 @@ def append_task_log(entry: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _log_finished_minimal(chat_id: int, thread_id: int, sid: str,
+                          task_text: str, res: dict | None = None) -> None:
+    """Ghi "finished" tối thiểu khi lượt chạy kết thúc bất thường (exception
+    phía bot) — cặp started/finished không bao giờ lệch, kể cả khi handler
+    hỏng trước khi kịp ghi log."""
+    append_task_log({
+        "event": "finished",
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "chat_id": chat_id,
+        "topic_id": thread_id,
+        "session_id": sid,
+        "task": task_text,
+        "rc": (res or {}).get("rc"),
+        "tools": (res or {}).get("tools") or [],
+        "duration_s": (res or {}).get("elapsed"),
+    })
 
 
 # ---------- ảnh ----------
@@ -798,6 +909,8 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         async with sem:
             sess = get_session(key)
             sid = sess["id"]
+            # nội dung lượt chạy: dùng chung cho started/finished (kể cả nhánh lỗi)
+            task_text = _one_line(text or f"(kèm ảnh) {img_path}", 200)
             # đăng ký để /stop dừng được lượt này
             entry = {"cancel": asyncio.Event()}
             running[key] = entry
@@ -811,7 +924,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     "chat_id": msg.chat_id,
                     "topic_id": thread_id,
                     "session_id": sid,
-                    "task": _one_line(text or f"(kèm ảnh) {img_path}", 200),
+                    "task": task_text,
                 })
             except Exception:
                 log.warning("không ghi được task log started", exc_info=True)
@@ -857,7 +970,11 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     other = ["--session-id", sid] if sess["started"] else ["--resume", sid]
                     res2 = await claude_run(other)
                     out2 = res2["result"] or res2["text"] or status.tail.strip()
-                    if res2["rc"] in (0, 124, 137) or out2:
+                    # nhận retry kể cả khi bị /stop giữa chừng (cancelled: rc
+                    # âm, không output) — nếu không, tin báo lại là "Lỗi (exit
+                    # N)" dù người dùng vừa chủ động dừng.
+                    if (res2["rc"] in (0, 124, 137) or out2
+                            or res2.get("cancelled")):
                         res, out = res2, out2
                 rc = res["rc"]
                 # claude đã chạy (kể cả bị deadline giết) -> session tồn tại
@@ -898,8 +1015,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                             "chat_id": msg.chat_id,
                             "topic_id": thread_id,
                             "session_id": sid,
-                            "task": _one_line(text or f"(kèm ảnh) {img_path}",
-                                              200),
+                            "task": task_text,
                             "summary": _one_line(out, 300),
                             "tokens_in": u.get("input_tokens"),
                             "tokens_out": u.get("output_tokens"),
@@ -917,26 +1033,30 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                         # lượt hỏi đáp thuần: cũng ghi "finished" tối thiểu để
                         # cặp started/finished không lệch (tránh hiểu nhầm là
                         # bị kill giữa chừng)
-                        append_task_log({
-                            "event": "finished",
-                            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                time.gmtime()),
-                            "chat_id": msg.chat_id,
-                            "topic_id": thread_id,
-                            "session_id": sid,
-                            "task": _one_line(text or f"(kèm ảnh) {img_path}",
-                                              200),
-                            "rc": res.get("rc"),
-                            "tools": res.get("tools") or [],
-                            "duration_s": res.get("elapsed"),
-                        })
+                        _log_finished_minimal(msg.chat_id, thread_id, sid,
+                                              task_text, res)
                 except Exception:
                     log.warning("không ghi được task log", exc_info=True)
             except asyncio.TimeoutError:
+                # best-effort: lượt này chết bất thường -> vẫn phải có finished
+                # để ledger không còn dòng started mồ côi (bệnh của sự cố
+                # 19/12). Lỗi ghi log không được che lỗi gốc.
+                try:
+                    _log_finished_minimal(msg.chat_id, thread_id, sid,
+                                          task_text)
+                except Exception:
+                    log.warning("không ghi được task log finished (timeout)",
+                                exc_info=True)
                 mark_started(key, sid)
                 reply = "Hết thời gian chờ."
             except Exception as exc:
                 log.exception("run failed")
+                try:
+                    _log_finished_minimal(msg.chat_id, thread_id, sid,
+                                          task_text)
+                except Exception:
+                    log.warning("không ghi được task log finished (lỗi)",
+                                exc_info=True)
                 reply = f"Lỗi thực thi: {exc}"
             finally:
                 running.pop(key, None)
