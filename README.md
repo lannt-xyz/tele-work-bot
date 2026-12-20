@@ -36,15 +36,24 @@ bot chuyển cho claude CLI chạy trong Docker và trả kết quả về đún
   trạng thái bị xoá, câu trả lời đầy đủ gửi thành tin riêng (chunk như cũ).
   Tin trạng thái gửi với `disable_notification` và các lần edit không đẩy
   notification — **chỉ tin trả lời cuối cùng mới ping bạn**.
-- **Timeout idle-based, 2 lớp**: stream còn nhả output (kể cả noise) thì đồng
+- **Timeout idle-based, nhiều lớp**: stream còn nhả output (kể cả noise) thì đồng
   hồ idle được reset — task dài không bị cắt chừng nào claude còn tiến. Bot
   giết khi stream **im lặng** `CLAUDE_IDLE_TIMEOUT` giây (mặc định 600 → coi
-  như kẹt) hoặc chạm trần tuyệt đối `CLAUDE_TOTAL_TIMEOUT` giây mỗi lượt (mặc
-  định 3600 — bọc `timeout -k 10 N` trong container + backstop `N+30` trong bot).
-- **Log task**: lượt claude nào có dùng tool thao tác (Edit/Write/Bash/Task...)
-  hoặc bị timeout được ghi 1 dòng JSONL vào `<workspace>/.tg-logs/tasks.jsonl`:
-  yêu cầu (`task`), tóm tắt kết quả (`summary`), token tiêu thụ, thời lượng,
-  công cụ đã dùng. Hỏi đáp thuần (chỉ đọc/tìm kiếm, không timeout) không ghi.
+  như kẹt), chạm trần tuyệt đối `CLAUDE_TOTAL_TIMEOUT` giây mỗi lượt (mặc
+  định 3600 — bọc `timeout -k 10 N` trong container + backstop `N+30` trong bot),
+  hoặc tool tức thời (Read/Grep/Glob/LS) **kẹt** không có tool_result quá
+  `CLAUDE_STUCK_TOOL_TIMEOUT` giây (mặc định 300 — idle timeout bị tạm dừng
+  khi có tool đang chờ nên không bắt được ca này). Tin trạng thái hiện
+  **"📴 Stream im lặng Xm"** khi ≥60s không có event — thấy sớm thay vì đoán.
+- **`/stop`**: dừng chủ động tác vụ đang chạy của Topic, không cần chờ
+  timeout. Bot giết sạch cả process con lẫn claude trong container (theo
+  session-id), không để tiến trình mồ côi.
+- **Log task thành ledger**: mỗi lượt chạy ghi vào
+  `<workspace>/.tg-logs/tasks.jsonl` cặp `event: started` → `event: finished`
+  (kể cả lượt bị kill, không còn dòng `started` mồ côi). Lượt có tool thao tác
+  (Edit/Write/Bash/Task...) hoặc bị timeout ghi `finished` đầy đủ (yêu cầu,
+  `summary`, token, thời lượng, công cụ); hỏi đáp thuần chỉ đọc/tìm kiếm ghi
+  `finished` tối giản (không summary/token).
 - **Tự chữa session**: claude lỗi (không phải lỗi docker/timeout) → thử lại một lần
   với flag còn lại (`--session-id` ↔ `--resume`); `/new` giữa lúc đang chạy không
   làm hỏng session của tin khác.
@@ -155,6 +164,7 @@ find "$WORKSPACE_DIR/.tg-uploads" -type f -mtime +7 -delete
    ngữ cảnh giữ theo Topic.
 3. Lệnh:
    - `/new` — xoá session của Topic hiện tại, tin kế tiếp bắt đầu hội thoại mới.
+   - `/stop` — dừng ngay tác vụ đang chạy của Topic này.
    - `/start` — trợ giúp.
    - Lệnh `/...` khác → bot báo không hỗ trợ (không gửi cho claude).
 4. Bot chỉ trả lời `TELEGRAM_ALLOWED_USER_ID`; người khác nhắn là bot im lặng.
@@ -170,7 +180,10 @@ python3 -m unittest test_bot -v     # cần Python >= 3.10, không cần cài PT
 - Độ phủ: session (`/new`, `mark_started` không hồi sinh key đã xoá), luồng
   `--session-id` → `--resume`, tự chữa flag, preflight cả 2 chế độ, ảnh, kiểm soát
   truy cập, chunk 3900 + `RetryAfter`, lock/xếp hàng, race `/new` giữa chừng,
-  `run()` với process thật (echo, timeout kill, cwd).
+  `/stop` (topic rảnh + huỷ task đang chạy), huỷ bằng `asyncio.Event` và bắt
+  tool tức thời kẹt (subprocess thật), dòng "stream im lặng", ledger
+  `started`/`finished` (task vs hỏi đáp tối giản), `run()` với process thật
+  (echo, timeout kill, cwd).
 
 ## Chạy không cần Docker (bot trên host, systemd)
 
@@ -198,6 +211,7 @@ Hướng dẫn systemd đầy đủ (env file `chmod 600`, unit file, group dock
 | `Claude CLI không tìm thấy trong container` | image build lỗi (npm install không chạy) — build lại `docker compose up -d --build` |
 | Bot trả lời lạ/lệch ngữ cảnh trong Topic | session hỏng → nhắn `/new` trong Topic |
 | `Không có tiến trình Ns (có vẻ kẹt)` | stream im lặng quá `CLAUDE_IDLE_TIMEOUT` → task treo thật hoặc chờ thứ gì quá lâu; gửi lại/chia nhỏ yêu cầu, nếu thấy khung chờ hợp lý thì tăng biến này trong `.env` rồi restart |
+| `Tool Read kẹt quá Ns, đã dừng tác vụ` | tool tức thời (Read/Grep/Glob/LS) không có tool_result quá `CLAUDE_STUCK_TOOL_TIMEOUT` giây → stream kẹt thật; thấy "📴 Stream im lặng" kéo dài thì nên chủ động `/stop` |
 | `Tác vụ chạy quá trần tuyệt đối Ns` | task dài thật sự vượt `CLAUDE_TOTAL_TIMEOUT` → tăng biến này trong `.env` rồi restart |
 | Tin thứ 2 cùng Topic báo "xếp hàng chờ" | đúng thiết kế: lock theo Topic, tối đa `MAX_PARALLEL` lượt chạy đồng thời |
 | Ảnh không được gửi đi | bot báo `Không lưu được ảnh: ...` khi tải từ Telegram lỗi; kiểm tra volume `/workspace` writable (uid 1000) |

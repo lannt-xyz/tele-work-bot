@@ -205,6 +205,8 @@ class ClaudeRunner:
         self.stream_usage = None
         self.stream_turns = None
         self.stream_elapsed = 0.0
+        self.stream_cancelled = False
+        self.stream_stuck_tool = None
 
     async def __call__(self, *cmd, timeout, cwd=None):
         # phần preflight vẫn đi qua bot.run
@@ -217,20 +219,32 @@ class ClaudeRunner:
         return (0, "", "")
 
     async def stream(self, cmd, cwd=None, idle_timeout=None, max_total=None,
-                     on_event=None):
+                     on_event=None, cancel=None):
         # phần chạy claude đi qua bot.run_claude_stream
         self.claude_calls.append(list(cmd))
         self.claude_cwds.append(cwd)
         if self.delay:
             await asyncio.sleep(self.delay)  # chỉ làm chậm phần claude
         rc, out, err = self.results.pop(0) if self.results else (0, "ok", "")
+        timed_out = (rc in (124, 137) or self.stream_cancelled
+                     or bool(self.stream_stuck_tool))
+        if self.stream_cancelled:
+            kind = "cancel"
+        elif self.stream_stuck_tool:
+            kind = "stuck"
+        elif rc in (124, 137):
+            kind = "total"
+        else:
+            kind = None
         return {
             "rc": rc,
             "result": out or None,
             "text": out or "",
             "err": err,
-            "timed_out": rc in (124, 137),
-            "timed_out_kind": "total" if rc in (124, 137) else None,
+            "timed_out": timed_out,
+            "timed_out_kind": kind,
+            "cancelled": self.stream_cancelled,
+            "stuck_tool": self.stream_stuck_tool,
             "is_error": False,
             "tools": self.stream_tools,
             "usage": self.stream_usage,
@@ -264,6 +278,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
             p.start()
             self.addCleanup(p.stop)
         bot.locks.clear()
+        bot.running.clear()
 
     def key_of(self, msg):
         return f"{msg.chat_id}:{msg.message_thread_id or 0}"
@@ -407,7 +422,7 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def fake_stream(cmd, cwd=None, idle_timeout=None, max_total=None,
-                              on_event=None):
+                              on_event=None, cancel=None):
             calls.append(list(cmd))
             return {"rc": -9, "result": None, "text": "", "err": "",
                     "timed_out": True, "timed_out_kind": "idle",
@@ -419,6 +434,54 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("Không có tiến trình", msg.replies[0])
         self.assertTrue(bot.get_session(self.key_of(msg))["started"])
+
+    # ---------- /stop: dừng tác vụ đang chạy ----------
+    async def test_stop_with_no_running_task(self):
+        msg = FakeMessage(text="/stop")
+        await self.run_handle(FakeUpdate(msg), ClaudeRunner())
+        self.assertIn("không có tác vụ nào đang chạy", msg.replies[0])
+
+    async def test_stop_cancels_running_task(self):
+        # task đang chờ trong stream -> /stop set cancel; stream quan sát thấy,
+        # trả cancelled; handler báo "đã dừng"; registry dọn sạch
+        async def slow_stream(cmd, cwd=None, idle_timeout=None, max_total=None,
+                              on_event=None, cancel=None):
+            if cancel is not None:
+                await asyncio.wait_for(cancel.wait(), timeout=2.0)
+            return {"rc": 0, "result": "", "text": "", "err": "",
+                    "timed_out": False, "timed_out_kind": None,
+                    "cancelled": bool(cancel is not None and cancel.is_set()),
+                    "stuck_tool": None, "is_error": False, "tools": [],
+                    "usage": None, "num_turns": None, "cost_usd": None,
+                    "elapsed": 0.0}
+
+        m1 = FakeMessage(text="long job")
+        m2 = FakeMessage(text="/stop")
+        with mock.patch.object(bot, "run", ClaudeRunner()), \
+                mock.patch.object(bot, "run_claude_stream", slow_stream):
+            t1 = asyncio.ensure_future(
+                bot.handle(FakeUpdate(m1), FakeContext()))
+            await asyncio.sleep(0.1)  # t1 vào sem, đăng ký entry, vào stream
+            await bot.handle(FakeUpdate(m2), FakeContext())  # /stop set cancel
+            self.assertIn("Đã gửi lệnh dừng", m2.replies[0])
+            await t1
+        self.assertIn("Đã dừng tác vụ theo lệnh /stop", m1.replies[0])
+        self.assertEqual(bot.running, {})
+
+    async def test_cancel_reply_message(self):
+        runner = ClaudeRunner()
+        runner.stream_cancelled = True
+        msg = FakeMessage(text="do it", chat_id=-31)
+        await self.run_handle(FakeUpdate(msg), runner)
+        self.assertIn("/stop", msg.replies[0])
+
+    async def test_stuck_reply_message(self):
+        runner = ClaudeRunner()
+        runner.stream_stuck_tool = "Read"
+        msg = FakeMessage(text="read it", chat_id=-32)
+        await self.run_handle(FakeUpdate(msg), runner)
+        self.assertIn("Read", msg.replies[0])
+        self.assertIn("kẹt", msg.replies[0])
 
     # ---------- chế độ chạy: docker exec vs direct ----------
     async def test_docker_mode_uses_docker_exec(self):
@@ -838,6 +901,52 @@ class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["timed_out"])
         self.assertEqual(res["timed_out_kind"], "idle")
 
+    async def test_cancel_event_stops_run(self):
+        # stream phát 1 event rồi kẹt (sleep dài); set cancel -> dừng ngay,
+        # kind="cancel", process bị giết (không chờ hết sleep)
+        script = (
+            "import json\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'text','text':'hi'}]}}), flush=True)\n"
+            "import time; time.sleep(30)\n"
+        )
+        cancel = asyncio.Event()
+
+        async def set_later():
+            await asyncio.sleep(0.3)
+            cancel.set()
+
+        t0 = time.monotonic()
+        setter = asyncio.ensure_future(set_later())
+        res = await bot.run_claude_stream(
+            [sys.executable, "-c", script], cwd=None,
+            idle_timeout=60, max_total=60, on_event=lambda e: None,
+            cancel=cancel,
+        )
+        await setter
+        self.assertTrue(res["cancelled"])
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["timed_out_kind"], "cancel")
+        self.assertLess(time.monotonic() - t0, 10)  # không chờ đủ 30s
+
+    async def test_stuck_instant_tool_killed(self):
+        # tool_use Read (INSTANT_TOOLS) rồi stream im lặng -> quá
+        # STUCK_TOOL_TIMEOUT => kind="stuck", stuck_tool="Read"
+        script = (
+            "import json\n"
+            "print(json.dumps({'type':'assistant','message':{'content':"
+            "[{'type':'tool_use','id':'t1','name':'Read',"
+            "'input':{'file_path':'/x'}}]}}), flush=True)\n"
+            "import time; time.sleep(30)\n"
+        )
+        with mock.patch.object(bot, "STUCK_TOOL_TIMEOUT", 0.3):
+            t0 = time.monotonic()
+            res, _ = await self._run(script, idle_timeout=60, max_total=60)
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(res["timed_out_kind"], "stuck")
+        self.assertEqual(res["stuck_tool"], "Read")
+        self.assertLess(time.monotonic() - t0, 10)
+
 
 class TaskLogTest(unittest.IsolatedAsyncioTestCase):
     """Log task JSONL: chỉ ghi lượt "làm task", hỏi đáp thuần không ghi."""
@@ -878,8 +987,9 @@ class TaskLogTest(unittest.IsolatedAsyncioTestCase):
         msg = FakeMessage(text="sửa file A rồi chạy test giùm tôi")
         await self.run_one(runner, msg)
         es = self.entries()
-        self.assertEqual(len(es), 1)
-        e = es[0]
+        # ledger: mỗi lượt có cặp started -> finished
+        self.assertEqual([e.get("event") for e in es], ["started", "finished"])
+        e = es[-1]  # finished (dòng giàu thông tin)
         self.assertEqual(e["task"], "sửa file A rồi chạy test giùm tôi")
         self.assertEqual(e["summary"], "ok")  # out mặc định của ClaudeRunner
         self.assertEqual(e["tokens_in"], 100)
@@ -901,19 +1011,28 @@ class TaskLogTest(unittest.IsolatedAsyncioTestCase):
         runner.stream_tools = ["Write"]
         msg = FakeMessage(text="làm " + "x" * 500)
         await self.run_one(runner, msg)
-        e = self.entries()[0]
+        e = [x for x in self.entries() if x.get("event") == "finished"][0]
         self.assertLessEqual(len(e["task"]), 200)
         self.assertTrue(e["task"].endswith("…"))
 
-    async def test_qa_not_logged(self):
-        # tool chỉ đọc/tìm -> hỏi đáp, không ghi
+    async def test_qa_turn_logs_minimal_not_rich(self):
+        # hỏi đáp thuần (chỉ tool đọc/tìm, hoặc không dùng tool): vẫn có cặp
+        # started/finished để ledger không lệch, nhưng finished TỐI THIỂU —
+        # không summary/tokens (không coi là "làm task")
         r1 = ClaudeRunner()
         r1.stream_tools = ["Read", "Grep"]
         await self.run_one(r1, FakeMessage(text="hàm này làm gì?", chat_id=-11))
-        # không dùng tool nào (trả lời text thuần) -> không ghi
+        # không dùng tool nào (trả lời text thuần) -> cũng ledger tối thiểu
         r2 = ClaudeRunner()
         await self.run_one(r2, FakeMessage(text="hello", chat_id=-12))
-        self.assertEqual(self.entries(), [])
+        es = self.entries()
+        self.assertEqual([e.get("event") for e in es],
+                         ["started", "finished", "started", "finished"])
+        fins = [e for e in es if e.get("event") == "finished"]
+        self.assertEqual(len(fins), 2)
+        for e in fins:
+            self.assertNotIn("summary", e)
+            self.assertNotIn("tokens_in", e)
 
     async def test_timeout_turn_logged(self):
         runner = ClaudeRunner([(137, "", "")])
@@ -921,10 +1040,11 @@ class TaskLogTest(unittest.IsolatedAsyncioTestCase):
         runner.stream_elapsed = 601.0
         await self.run_one(runner, FakeMessage(text="review PR 73", chat_id=-13))
         es = self.entries()
-        self.assertEqual(len(es), 1)
-        self.assertTrue(es[0]["timed_out"])
-        self.assertEqual(es[0]["rc"], 137)
-        self.assertEqual(es[0]["duration_s"], 601.0)
+        self.assertEqual([e.get("event") for e in es], ["started", "finished"])
+        e = es[-1]
+        self.assertTrue(e["timed_out"])
+        self.assertEqual(e["rc"], 137)
+        self.assertEqual(e["duration_s"], 601.0)
 
     async def test_log_failure_does_not_break_reply(self):
         runner = ClaudeRunner()
@@ -1115,6 +1235,16 @@ class LiveStatusTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("💻 ls", text)
         self.assertIn("nội dung đang viết", text)
         self.assertLessEqual(len(text), bot.LIVE_LIMIT)
+
+    def test_compose_shows_silence_line_when_stream_idle(self):
+        st = bot.LiveStatus(FakeBot(), -1, None, None)
+        # stream vừa im lặng >=60s -> phải hiện dòng "im lặng" để biết đang chờ
+        st._last_event = time.monotonic() - 120
+        text = st._compose()
+        self.assertIn("im lặng", text)
+        # có event mới -> hết im lặng, dòng biến mất
+        st.feed({"type": "system", "subtype": "status", "status": "thinking"})
+        self.assertNotIn("im lặng", st._compose())
 
     async def test_start_send_edit_delete_lifecycle(self):
         fb = FakeBot()
