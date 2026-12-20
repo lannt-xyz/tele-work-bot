@@ -787,6 +787,25 @@ class StreamRunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["rc"], 3)
         self.assertIn("boom", res["err"])
 
+    async def test_stderr_holder_does_not_hang_turn(self):
+        # process con còn sót giữ pipe stderr sau khi process chính đã chết
+        # (stdout vẫn EOF vì đã chuyển sang devnull): `await err_task` không
+        # được chờ mãi — lượt phải hoàn tất trong ~EOF_GRACE với err="".
+        # (code cũ: test này treo vĩnh viễn — đúng symptom lượt 12/20 12:27)
+        script = (
+            "import json, subprocess, sys\n"
+            "print(json.dumps({'type':'result','result':'ok'}), flush=True)\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1)'],"
+            " stdout=subprocess.DEVNULL)\n"
+        )
+        t0 = time.monotonic()
+        with mock.patch.object(bot, "EOF_GRACE", 0.2):
+            res, _ = await self._run(script)
+        self.assertEqual(res["result"], "ok")
+        self.assertEqual(res["rc"], 0)
+        self.assertEqual(res["err"], "")
+        self.assertLess(time.monotonic() - t0, 3)  # không treo chờ pipe stderr
+
     async def test_idle_timeout_kills_silent_process(self):
         t0 = time.monotonic()
         res, _ = await self._run("import time; time.sleep(30)",

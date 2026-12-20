@@ -733,7 +733,17 @@ async def run_claude_stream(cmd: list[str], cwd: str | None, idle_timeout: float
                 await pending
             except (asyncio.CancelledError, Exception):
                 pass
-        err = (await err_task).decode(errors="replace").strip()
+        # stderr: chờ EOF có hạn. Process con còn sót giữ pipe stderr (process
+        # nền detached, con mồ côi của tool) khiến stderr không bao giờ EOF sau
+        # khi claude đã chết — chờ mãi là freeze vĩnh viễn ngay sau khi claude
+        # xong việc: không finished, không reply, tin trạng thái tick mãi, topic
+        # kẹt lock. Mọi đồng hồ an toàn (idle/total/stuck) đều nằm trong vòng
+        # đọc đã thoát nên không phủ điểm này. Hết EOF_GRACE thì bỏ đọc.
+        try:
+            raw_err = await asyncio.wait_for(err_task, timeout=EOF_GRACE)
+            err = raw_err.decode(errors="replace").strip()
+        except asyncio.TimeoutError:
+            err = ""
     return {
         "rc": rc,
         "result": result,
