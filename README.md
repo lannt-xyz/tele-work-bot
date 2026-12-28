@@ -82,7 +82,7 @@ xem mục "Chạy không cần Docker" và plan chi tiết ở [`plans/ke-hoach-
 |---|---|
 | `bot.py` | cầu nối Telegram → claude CLI (một file, không phụ thuộc project khác) |
 | `test_bot.py` | 62 unit test, không cần Docker/PTB thật để chạy |
-| `Dockerfile` | image `node:22-bookworm-slim` + claude CLI + python venv + PTB |
+| `Dockerfile` | image `node:22-bookworm-slim` + claude CLI + gh CLI + python venv + PTB |
 | `docker-compose.yml` | chạy 1 service, mount workspace + volume `~/.claude` |
 | `.env.example` | mẫu biến môi trường → copy thành `.env` |
 | `plans/ke-hoach-claude-telegram.md` | plan đầy đủ (kiến trúc, các vòng review, checklist nghiệm thu, systemd) |
