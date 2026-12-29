@@ -1,0 +1,27 @@
+services:
+  tele-work-bot-run:
+    build: .
+    image: tele-work-bot:latest
+    container_name: tele-work-bot-run
+    restart: unless-stopped
+    stdin_open: true   # Bắt buộc cho giao diện tương tác của Claude CLI
+    tty: true          # Bắt buộc cho giao diện tương tác của Claude CLI
+    env_file: .env             # TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USER_ID, ANTHROPIC_*...
+    environment:
+      CLAUDE_EXEC_MODE: direct   # claude CLI nằm sẵn trong image -> chạy trực tiếp
+      HOST_WORKSPACE: /workspace
+    entrypoint: ["/bin/bash", "-lc"]
+    command: ["claude --dangerously-skip-permissions"]
+    volumes:
+      - ./workspace:/workspace:rw
+      - .claude:/home/node/.claude:rw
+      - .claude.json:/home/node/.claude.json:rw   # MỚI — claude CLI config, trước đây rebuild là mất
+      - .gh-config:/home/node/.config/gh:rw       # gh CLI (hosts.yml chứa token)
+      - ~/.netrc:/home/node/.netrc:rw             # git/curl push qua HTTPS (KHÔNG phải gh)
+      - ~/.ssh:/home/node/.ssh:ro                 # ssh keys (chỉ cần đọc)
+    networks:
+      - ai-hub
+
+networks:
+  ai-hub:
+    external: true

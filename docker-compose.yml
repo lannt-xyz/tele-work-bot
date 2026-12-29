@@ -9,12 +9,12 @@ services:
       CLAUDE_EXEC_MODE: direct   # claude CLI nằm sẵn trong image -> chạy trực tiếp
       HOST_WORKSPACE: /workspace
     volumes:
-      - ./workspace:/workspace:rw          # workspace (topic cache, logs, ...)
-      - .claude:/home/node/.claude:rw          # claude CLI cache
-      - .config:/home/node/.config:rw          # claude CLI config
-      - .gh-config:/home/node/.config/gh:rw   # gh CLI config
-      - ~/.netrc:/home/node/.netrc:rw                  # gh CLI auth
-      - ~/.ssh:/home/node/.ssh:rw                      # ssh keys
+      - ./workspace:/workspace:rw
+      - .claude:/home/node/.claude:rw
+      - .claude.json:/home/node/.claude.json:rw   # MỚI — claude CLI config, trước đây rebuild là mất
+      - .gh-config:/home/node/.config/gh:rw       # gh CLI (hosts.yml chứa token)
+      - ~/.netrc:/home/node/.netrc:rw             # git/curl push qua HTTPS (KHÔNG phải gh)
+      - ~/.ssh:/home/node/.ssh:ro                 # ssh keys (chỉ cần đọc)
     networks:
       - ai-hub
 

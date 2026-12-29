@@ -12,3 +12,5 @@ workspace/
 .claude/
 .config/
 .gh-config/
+
+.claude.json
